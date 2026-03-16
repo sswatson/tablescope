@@ -1,0 +1,16 @@
+{
+  "name": "tablescope",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build_frontend.mjs"
+  },
+  "devDependencies": {
+    "@tanstack/solid-table": "^8.21.3",
+    "@tanstack/solid-virtual": "^3.13.12",
+    "solid-js": "^1.9.9",
+    "vite": "^7.1.7",
+    "vite-plugin-solid": "^2.11.10"
+  }
+}

@@ -1,0 +1,45 @@
+[project]
+name = "tablescope"
+version = "0.2.0"
+description = "A lazy table viewer with narwhals-backed query pushdown, for Marimo or Juptyer"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["marimo", "dataframe", "table", "widget", "narwhals"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+authors = [
+    { name = "Samuel S. Watson", email = "samuel.s.watson@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "anywidget>=0.9.18",
+    "marimo>=0.20.4",
+    "narwhals>=2.18.0",
+    "pyarrow>=19.0.1",
+    "traitlets>=5.14.3",
+]
+
+[project.scripts]
+tablescope = "tablescope:main"
+
+[build-system]
+requires = ["uv_build>=0.10.9,<0.11.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "tablescope"
+
+[dependency-groups]
+dev = [
+    "hvplot>=0.12.2",
+    "marimo[mcp]>=0.20.4",
+    "polars>=1.39.0",
+    "pytest>=8.4.2",
+    "twine>=6.2.0",
+]
