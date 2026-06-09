@@ -119,3 +119,29 @@ def test_fetch_rows_applies_date_filters() -> None:
     )
 
     assert [row["id"] for row in result["rows"]] == [1, 2, 3]
+
+
+def test_rows_serialize_non_finite_floats_to_strings() -> None:
+    import json
+
+    frame = pl.DataFrame(
+        {"x": [1.0, float("nan"), float("inf"), float("-inf"), None]}
+    ).lazy()
+    engine = TableEngine(frame)
+
+    rows = engine.fetch_rows(offset=0, limit=10)["rows"]
+
+    assert [row["x"] for row in rows] == [1.0, "NaN", "Infinity", "-Infinity", None]
+    # The payload must be strict JSON; json.dumps(allow_nan=False) enforces it.
+    json.dumps(rows, allow_nan=False)
+
+
+def test_describe_column_serializes_non_finite_stats() -> None:
+    import json
+
+    frame = pl.DataFrame({"x": [float("nan"), float("nan")]}).lazy()
+    engine = TableEngine(frame)
+
+    result = engine.describe_column("x")
+
+    json.dumps(result, allow_nan=False)

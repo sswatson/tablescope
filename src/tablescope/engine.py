@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
-from math import floor
+from math import floor, isfinite, isnan
 from typing import Any, Literal, cast
 
 import narwhals as nw
@@ -419,6 +419,12 @@ class TableEngine:
         return {key: self._jsonify_scalar(item) for key, item in value.items()}
 
     def _jsonify_scalar(self, value: Any) -> Any:
+        # Non-finite floats serialize to the literals NaN/Infinity, which are
+        # not valid JSON and break JSON.parse in the browser.
+        if isinstance(value, float) and not isfinite(value):
+            if isnan(value):
+                return "NaN"
+            return "Infinity" if value > 0 else "-Infinity"
         if isinstance(value, (datetime, date, time)):
             return value.isoformat()
         if isinstance(value, Decimal):
