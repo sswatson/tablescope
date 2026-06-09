@@ -64,6 +64,7 @@ class TableEngine:
         self._page_size = max(1, page_size)
         self._frequency_limit = max(1, frequency_limit)
         self._total_rows_cache: int | None = None
+        self._filtered_count_cache: dict[Any, int] = {}
 
         schema = (
             normalized.collect_schema()
@@ -120,7 +121,7 @@ class TableEngine:
     ) -> dict[str, Any]:
         filter_specs = filters or []
         filtered = self._apply_filters(self._frame, filter_specs)
-        total_rows = self._frame_total_rows(filtered)
+        total_rows = self._filtered_total_rows(filtered, filter_specs)
         bounded_offset = max(0, min(offset, max(0, total_rows - 1)))
         effective_limit = max(1, limit or self._page_size)
         bounded_limit = min(effective_limit, max(1, total_rows - bounded_offset))
@@ -162,7 +163,9 @@ class TableEngine:
         filters: list[FilterSpec] | None = None,
     ) -> dict[str, Any]:
         filter_specs = filters or []
-        total_rows = self._frame_total_rows(self._apply_filters(self._frame, filter_specs))
+        total_rows = self._filtered_total_rows(
+            self._apply_filters(self._frame, filter_specs), filter_specs
+        )
         effective_limit = limit or self._page_size
         if total_rows <= effective_limit:
             offset = 0
@@ -281,6 +284,32 @@ class TableEngine:
         if len(by) == 1:
             return frame.sort(by[0], descending=descending[0], nulls_last=True)
         return frame.sort(by, descending=descending, nulls_last=True)
+
+    def _filtered_total_rows(self, frame: Frame, filters: list[FilterSpec]) -> int:
+        """Count rows in a filtered frame, caching per filter combination.
+
+        Without this, every page fetch under an active filter re-counts the
+        entire filtered dataset, making scrolling O(dataset) per page on lazy
+        backends.
+        """
+        if not filters:
+            return self.total_rows
+
+        key: Any
+        try:
+            key = tuple(filters)
+            hash(key)
+        except TypeError:
+            # Unhashable filter values (e.g. lists) skip the cache.
+            key = None
+
+        if key is not None and key in self._filtered_count_cache:
+            return self._filtered_count_cache[key]
+
+        total = self._frame_total_rows(frame)
+        if key is not None:
+            self._filtered_count_cache[key] = total
+        return total
 
     def _frame_total_rows(self, frame: Frame) -> int:
         if frame is self._frame:

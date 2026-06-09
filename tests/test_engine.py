@@ -180,3 +180,25 @@ def test_slice_native_fallback_rejects_nonzero_offset() -> None:
 
     with pytest.raises(NotImplementedError):
         engine._slice_native(HeadOnlyFrame(), offset=2, limit=3)
+
+
+def test_filtered_total_rows_is_cached_across_page_fetches() -> None:
+    engine = make_engine()
+    filters = [FilterSpec(column="group", operator="eq", value="a")]
+
+    count_queries = 0
+    original = engine._frame_total_rows
+
+    def counting_frame_total_rows(frame):
+        nonlocal count_queries
+        count_queries += 1
+        return original(frame)
+
+    engine._frame_total_rows = counting_frame_total_rows  # type: ignore[method-assign]
+
+    first = engine.fetch_rows(offset=0, limit=2, filters=filters)
+    second = engine.fetch_rows(offset=2, limit=2, filters=filters)
+
+    assert first["total_rows"] == 3
+    assert second["total_rows"] == 3
+    assert count_queries == 1
