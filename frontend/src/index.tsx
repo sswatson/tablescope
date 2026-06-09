@@ -862,8 +862,8 @@ function App(props: { model: AnyModel }) {
         next.set(cacheKey, valueCounts);
         return next;
       });
-    }).catch(() => {
-      // Errors are surfaced elsewhere; nothing to cache.
+    }).catch((cause) => {
+      setError(cause instanceof Error ? cause.message : String(cause));
     }).finally(() => {
       setProfileLoading(false);
     });
