@@ -479,6 +479,7 @@ function App(props: { model: AnyModel }) {
       } else {
         mergeRows(response);
       }
+      setError("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
       setLoadingPages((current) => {
