@@ -360,6 +360,18 @@ class TableEngine:
 
     def _coerce_filter_value(self, column: str, value: Any) -> Any:
         dtype = self._schema[column]
+        if dtype == nw.Boolean:
+            if isinstance(value, bool):
+                return value
+            text = str(value).strip().lower()
+            if text in {"true", "t", "yes", "1"}:
+                return True
+            if text in {"false", "f", "no", "0"}:
+                return False
+            raise ValueError(
+                f"Filter for {column!r} requires a boolean value (true/false)."
+            )
+
         if dtype.is_numeric():
             text = str(value).strip()
             if text == "":

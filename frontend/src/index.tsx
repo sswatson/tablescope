@@ -169,9 +169,16 @@ function detectTheme() {
   return dark ? "dark" : "light";
 }
 
+function isBooleanColumn(column: ColumnMeta | undefined): boolean {
+  return column?.dtype.toLowerCase() === "boolean";
+}
+
 function filterOperatorsForColumn(column: ColumnMeta | undefined): FilterOperator[] {
   if (!column) {
     return ["contains"];
+  }
+  if (isBooleanColumn(column)) {
+    return ["eq", "neq"];
   }
   if (column.is_numeric || column.is_temporal) {
     return ["eq", "neq", "gt", "gte", "lt", "lte", "between"];
@@ -220,6 +227,9 @@ function filterInputType(column: ColumnMeta | undefined): string {
 }
 
 function filterPlaceholder(column: ColumnMeta | undefined, defaultText: string): string {
+  if (isBooleanColumn(column)) {
+    return "true / false";
+  }
   if (!column?.is_temporal) {
     return defaultText;
   }

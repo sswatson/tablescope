@@ -222,3 +222,33 @@ def test_fetch_rows_pages_eager_frames() -> None:
             sort=[SortSpec(column="id", direction="desc")],
         )
         assert [row["id"] for row in sorted_result["rows"]] == [5, 4, 3]
+
+
+def test_fetch_rows_applies_boolean_filters() -> None:
+    import pytest
+
+    frame = pl.DataFrame(
+        {"id": [0, 1, 2, 3], "flag": [True, False, True, False]}
+    ).lazy()
+    engine = TableEngine(frame)
+
+    result = engine.fetch_rows(
+        offset=0,
+        limit=10,
+        filters=[FilterSpec(column="flag", operator="eq", value="true")],
+    )
+    assert [row["id"] for row in result["rows"]] == [0, 2]
+
+    result = engine.fetch_rows(
+        offset=0,
+        limit=10,
+        filters=[FilterSpec(column="flag", operator="neq", value="True")],
+    )
+    assert [row["id"] for row in result["rows"]] == [1, 3]
+
+    with pytest.raises(ValueError, match="boolean value"):
+        engine.fetch_rows(
+            offset=0,
+            limit=10,
+            filters=[FilterSpec(column="flag", operator="eq", value="maybe")],
+        )
