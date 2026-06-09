@@ -145,3 +145,38 @@ def test_describe_column_serializes_non_finite_stats() -> None:
     result = engine.describe_column("x")
 
     json.dumps(result, allow_nan=False)
+
+
+def test_slice_native_fallback_preserves_transformed_frame() -> None:
+    engine = make_engine()
+
+    class HeadOnlyFrame:
+        """Backend frame exposing neither slice nor limit, only head."""
+
+        def __init__(self) -> None:
+            self.head_args: list[int] = []
+
+        def head(self, n: int):
+            self.head_args.append(n)
+            return ("head-result", n)
+
+    native = HeadOnlyFrame()
+    result = engine._slice_native(native, offset=0, limit=3)
+
+    # The fallback must page the frame it was given (which carries any
+    # filters/sort), not the engine's original unfiltered frame.
+    assert result == ("head-result", 3)
+    assert native.head_args == [3]
+
+
+def test_slice_native_fallback_rejects_nonzero_offset() -> None:
+    import pytest
+
+    engine = make_engine()
+
+    class HeadOnlyFrame:
+        def head(self, n: int):
+            return ("head-result", n)
+
+    with pytest.raises(NotImplementedError):
+        engine._slice_native(HeadOnlyFrame(), offset=2, limit=3)

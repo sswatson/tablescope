@@ -385,8 +385,10 @@ class TableEngine:
                 except TypeError:
                     pass
 
-        if offset == 0:
-            return self._as_lazy(self._frame).head(limit).to_native()
+        # `native` already carries the applied filters and sort; falling back
+        # to self._frame here would silently discard them.
+        if offset == 0 and hasattr(native, "head"):
+            return native.head(limit)
 
         msg = (
             "This backend does not expose a native paginated slice API. "
