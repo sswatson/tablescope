@@ -117,14 +117,18 @@ function createRpc(model: AnyModel) {
   return { call, dispose };
 }
 
-function formatValue(value: unknown) {
+function formatValue(value: unknown, dtype?: string) {
   if (value === null || value === undefined) {
     return "null";
   }
   if (typeof value === "number") {
-    return Number.isInteger(value)
-      ? new Intl.NumberFormat().format(value)
-      : new Intl.NumberFormat(undefined, { maximumFractionDigits: 4 }).format(value);
+    if (Number.isInteger(value)) {
+      const text = new Intl.NumberFormat().format(value);
+      // Whole values in float columns keep a decimal so the dtype stays
+      // apparent (2.0 renders as "2.0", not "2").
+      return dtype?.toLowerCase().includes("float") ? `${text}.0` : text;
+    }
+    return new Intl.NumberFormat(undefined, { maximumFractionDigits: 4 }).format(value);
   }
   if (typeof value === "boolean") {
     return value ? "true" : "false";
@@ -317,13 +321,24 @@ function App(props: { model: AnyModel }) {
     filterOperatorsForColumn(filterMenuColumnMeta()),
   );
 
-  const MAX_VISIBLE_COLUMNS = 8;
+  // Size the column window to the available width instead of a fixed count.
+  const ROW_NUMBER_COLUMN_WIDTH = 64;
+  const ESTIMATED_COLUMN_WIDTH = 150;
+  const [containerWidth, setContainerWidth] = createSignal(0);
+  const maxVisibleColumns = createMemo(() => {
+    const width = containerWidth();
+    if (!width) {
+      return 8;
+    }
+    const fit = Math.floor((width - ROW_NUMBER_COLUMN_WIDTH) / ESTIMATED_COLUMN_WIDTH);
+    return Math.max(3, Math.min(16, fit));
+  });
   const [columnWindowStart, setColumnWindowStart] = createSignal(0);
 
   // Adjust window when selected column falls outside it.
   createEffect(() => {
     const all = visibleColumns();
-    if (all.length <= MAX_VISIBLE_COLUMNS) {
+    if (all.length <= maxVisibleColumns()) {
       setColumnWindowStart(0);
       return;
     }
@@ -335,31 +350,31 @@ function App(props: { model: AnyModel }) {
     }
 
     const start = columnWindowStart();
-    const end = start + MAX_VISIBLE_COLUMNS;
+    const end = start + maxVisibleColumns();
 
     if (selectedIdx < start) {
       setColumnWindowStart(selectedIdx);
     } else if (selectedIdx >= end) {
-      setColumnWindowStart(selectedIdx - MAX_VISIBLE_COLUMNS + 1);
+      setColumnWindowStart(selectedIdx - maxVisibleColumns() + 1);
     }
   });
 
   const windowedColumns = createMemo(() => {
     const all = visibleColumns();
-    if (all.length <= MAX_VISIBLE_COLUMNS) {
+    if (all.length <= maxVisibleColumns()) {
       return all;
     }
-    const start = Math.max(0, Math.min(columnWindowStart(), all.length - MAX_VISIBLE_COLUMNS));
-    return all.slice(start, start + MAX_VISIBLE_COLUMNS);
+    const start = Math.max(0, Math.min(columnWindowStart(), all.length - maxVisibleColumns()));
+    return all.slice(start, start + maxVisibleColumns());
   });
 
   const columnWindowRange = createMemo(() => {
     const all = visibleColumns();
     const windowed = windowedColumns();
-    if (windowed.length === 0 || all.length <= MAX_VISIBLE_COLUMNS) {
+    if (windowed.length === 0 || all.length <= maxVisibleColumns()) {
       return { start: 0, end: all.length, total: all.length };
     }
-    const start = Math.max(0, Math.min(columnWindowStart(), all.length - MAX_VISIBLE_COLUMNS));
+    const start = Math.max(0, Math.min(columnWindowStart(), all.length - maxVisibleColumns()));
     return { start, end: start + windowed.length, total: all.length };
   });
 
@@ -376,7 +391,7 @@ function App(props: { model: AnyModel }) {
       id: column.name,
       accessorKey: column.name,
       header: column.name,
-      cell: (info: { getValue: () => unknown }) => formatValue(info.getValue()),
+      cell: (info: { getValue: () => unknown }) => formatValue(info.getValue(), column.dtype),
       meta: column,
     })),
   ]);
@@ -671,6 +686,11 @@ function App(props: { model: AnyModel }) {
     if (!column || filterValue().trim() === "") {
       return;
     }
+    // Mirror the Apply button's validation: Enter in the lower-bound input
+    // must not submit a between filter with no upper bound.
+    if (filterOperator() === "between" && filterValueTo().trim() === "") {
+      return;
+    }
 
     const nextFilter: FilterSpec = {
       column,
@@ -752,8 +772,10 @@ function App(props: { model: AnyModel }) {
 
     const observer = new ResizeObserver(() => {
       rowVirtualizer.measure();
+      setContainerWidth(element.clientWidth);
     });
     observer.observe(element);
+    setContainerWidth(element.clientWidth);
 
     onCleanup(() => {
       observer.disconnect();
@@ -1007,7 +1029,7 @@ function App(props: { model: AnyModel }) {
           <div class="tscope-eyebrow">tablescope {version}</div>
           <p>
             {new Intl.NumberFormat().format(totalRows())} rows, {visibleColumns().length}/{columns.length} columns visible
-            <Show when={visibleColumns().length > MAX_VISIBLE_COLUMNS}>
+            <Show when={visibleColumns().length > maxVisibleColumns()}>
               {" "}(showing {columnWindowRange().start + 1}–{columnWindowRange().end} of {columnWindowRange().total}, use h/l to pan)
             </Show>
             , {new Intl.NumberFormat().format(loadedRowCount())} rows cached locally.
@@ -1148,8 +1170,8 @@ function App(props: { model: AnyModel }) {
 
       <div class="tscope-layout">
         <section class="tscope-table-card">
-          <div class="tscope-table-region">
-            <div class="tscope-table-header">
+          <div class="tscope-table-region" role="grid" aria-rowcount={totalRows() + 1}>
+            <div class="tscope-table-header" role="row">
               <For each={table.getFlatHeaders()}>
                 {(header) => {
                   const columnId = header.column.id;
@@ -1164,6 +1186,10 @@ function App(props: { model: AnyModel }) {
                         "is-selected": isSelectedColumn(columnId),
                         "is-sorted": Boolean(sortItem()),
                       }}
+                      role="columnheader"
+                      aria-sort={
+                        sortItem() ? (sortItem()?.desc ? "descending" : "ascending") : "none"
+                      }
                       data-column={columnId}
                       data-selected={isSelectedColumn(columnId) ? "true" : "false"}
                     >
@@ -1189,7 +1215,7 @@ function App(props: { model: AnyModel }) {
                         </span>
                         <Show when={sortItem()}>
                           <span class="tscope-sort-indicator">
-                            {sortItem()?.desc ? "↑" : "↓"}
+                            {sortItem()?.desc ? "↓" : "↑"}
                             <Show when={sorting().length > 1}>
                               <span class="tscope-sort-rank">{sortIndex() + 1}</span>
                             </Show>
@@ -1312,13 +1338,18 @@ function App(props: { model: AnyModel }) {
               </For>
             </div>
 
-            <div class="tscope-table-body-shell">
-              <div class="tscope-table-body" ref={scrollRef}>
-                <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative" }}>
+            <div class="tscope-table-body-shell" role="presentation">
+              <div class="tscope-table-body" ref={scrollRef} role="rowgroup">
+                <div
+                  role="presentation"
+                  style={{ height: `${rowVirtualizer.getTotalSize()}px`, position: "relative" }}
+                >
                   <For each={visibleRows()}>
                     {(entry) => (
                       <div
                         class={`tscope-row ${entry.index === activeRowIndex() ? "is-active" : ""}`}
+                        role="row"
+                        aria-rowindex={entry.index + 2}
                         style={{
                           transform: `translateY(${entry.start}px)`,
                           height: `${entry.size}px`,
@@ -1332,6 +1363,7 @@ function App(props: { model: AnyModel }) {
                         <For each={columnDefs()}>
                           {(columnDef) => {
                             const columnId = String(columnDef.id);
+                            const dtype = (columnDef as { meta?: ColumnMeta }).meta?.dtype;
                             const rawValue =
                               columnId === "__row__"
                                 ? entry.index + 1
@@ -1343,9 +1375,10 @@ function App(props: { model: AnyModel }) {
                                   "tscope-rownum": columnId === "__row__",
                                   "is-selected": isSelectedColumn(columnId),
                                 }}
+                                role="gridcell"
                                 data-column={columnId}
                                 data-selected={isSelectedColumn(columnId) ? "true" : "false"}
-                                title={entry.row ? formatValue(rawValue) : "Loading"}
+                                title={entry.row ? formatValue(rawValue, dtype) : "Loading"}
                                 onMouseDown={focusWidget}
                                 onClick={() => {
                                   focusWidget();
@@ -1380,7 +1413,7 @@ function App(props: { model: AnyModel }) {
                                   {columnId === "__row__" ? (
                                     rawValue as string | number
                                   ) : (
-                                    formatValue(rawValue)
+                                    formatValue(rawValue, dtype)
                                   )}
                                 </Show>
                               </div>

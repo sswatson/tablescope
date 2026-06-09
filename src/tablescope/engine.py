@@ -98,17 +98,15 @@ class TableEngine:
         return self._total_rows_cache
 
     def initial_payload(self) -> dict[str, Any]:
+        # Rows are intentionally not included: this payload is synced as
+        # widget state, so embedding the first page would duplicate it in
+        # every notebook snapshot. The frontend fetches page 0 over the
+        # message channel instead.
         return {
             "columns": [self._column_payload(name) for name in self._columns],
             "page_size": self._page_size,
             "total_rows": self.total_rows,
             "supports_random_access": self._supports_random_access,
-            "rows": self.fetch_rows(
-                offset=0,
-                limit=self._page_size,
-                sort=[],
-                filters=[],
-            ),
         }
 
     def fetch_rows(
@@ -162,6 +160,11 @@ class TableEngine:
         sort: list[SortSpec] | None = None,
         filters: list[FilterSpec] | None = None,
     ) -> dict[str, Any]:
+        """Fetch the page at a fractional position through the dataset.
+
+        Public API for programmatic use; the bundled frontend reaches
+        arbitrary offsets directly through fetch_rows.
+        """
         filter_specs = filters or []
         total_rows = self._filtered_total_rows(
             self._apply_filters(self._frame, filter_specs), filter_specs

@@ -97,18 +97,24 @@ def load_source(path_str: str):
     )
 
 
-def _pick_port(host: str, requested: int) -> int:
-    """Return `requested` if usable, otherwise an OS-assigned free port."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            sock.bind((host, requested))
-            return sock.getsockname()[1]
-        except OSError:
-            if requested != 0:
-                sock.bind((host, 0))
-                return sock.getsockname()[1]
+def _bind_socket(host: str, requested: int) -> socket.socket:
+    """Bind `requested` if usable, otherwise an OS-assigned free port.
+
+    The bound socket is handed to uvicorn directly, avoiding the race where
+    a probed port is released and grabbed by another process before the
+    server binds it.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((host, requested))
+    except OSError:
+        if requested == 0:
+            sock.close()
             raise
+        sock.bind((host, 0))
+    sock.set_inheritable(True)
+    return sock
 
 
 def main() -> None:
@@ -173,7 +179,8 @@ def main() -> None:
     os.environ[PAGE_SIZE_ENV] = str(args.page_size)
 
     host = args.host
-    port = _pick_port(host, args.port)
+    sock = _bind_socket(host, args.port)
+    port = sock.getsockname()[1]
 
     builder = create_asgi_app(quiet=True).with_app(path="", root=str(notebook_path))
     asgi_app = builder.build()
@@ -201,6 +208,6 @@ def main() -> None:
     config = uvicorn.Config(asgi_app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
     try:
-        server.run()
+        server.run(sockets=[sock])
     except KeyboardInterrupt:
         pass
