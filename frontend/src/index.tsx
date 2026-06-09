@@ -441,11 +441,6 @@ function App(props: { model: AnyModel }) {
       next.add(response.offset);
       return next;
     });
-    setLoadingPages((current) => {
-      const next = new Set(current);
-      next.delete(response.offset);
-      return next;
-    });
     setTotalRows(response.total_rows);
   };
 
@@ -482,6 +477,10 @@ function App(props: { model: AnyModel }) {
       setError("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      // Delete the *requested* offset: the backend clamps out-of-range
+      // offsets, so the response offset may differ and would otherwise
+      // leave this entry stuck in loadingPages forever.
       setLoadingPages((current) => {
         const next = new Set(current);
         next.delete(offset);
