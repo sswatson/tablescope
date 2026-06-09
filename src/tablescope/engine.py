@@ -384,8 +384,9 @@ class TableEngine:
 
     def _page_frame(self, frame: Frame, *, offset: int, limit: int) -> Frame:
         if isinstance(frame, nw.DataFrame):
-            arrow = frame.to_arrow()
-            return cast(Frame, nw.from_native(arrow.slice(offset, limit), eager_only=True))
+            # Slice before any conversion; converting the whole frame to
+            # Arrow first costs a full-table copy per page fetch.
+            return cast(Frame, frame[offset : offset + limit])
 
         native = frame.to_native()
         paged_native = self._slice_native(native, offset=offset, limit=limit)

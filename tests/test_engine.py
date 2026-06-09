@@ -202,3 +202,23 @@ def test_filtered_total_rows_is_cached_across_page_fetches() -> None:
     assert first["total_rows"] == 3
     assert second["total_rows"] == 3
     assert count_queries == 1
+
+
+def test_fetch_rows_pages_eager_frames() -> None:
+    import pyarrow as pa
+
+    frame = pl.DataFrame({"id": [0, 1, 2, 3, 4, 5]})
+    for source in (frame, pa.table({"id": [0, 1, 2, 3, 4, 5]})):
+        engine = TableEngine(source, page_size=2)
+
+        result = engine.fetch_rows(offset=2, limit=2)
+
+        assert result["offset"] == 2
+        assert [row["id"] for row in result["rows"]] == [2, 3]
+
+        sorted_result = engine.fetch_rows(
+            offset=0,
+            limit=3,
+            sort=[SortSpec(column="id", direction="desc")],
+        )
+        assert [row["id"] for row in sorted_result["rows"]] == [5, 4, 3]
