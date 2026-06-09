@@ -3,7 +3,6 @@ from __future__ import annotations
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
-import marimo as mo
 from anywidget import AnyWidget
 from traitlets import Bool, Dict, Int, Unicode
 
@@ -142,6 +141,10 @@ def view(
     page_size: int = 100,
     frequency_limit: int = 25,
 ):
+    # Imported lazily so widget() stays usable in environments (e.g. plain
+    # Jupyter) where marimo is not installed.
+    import marimo as mo
+
     return mo.ui.anywidget(
         widget(
             source,

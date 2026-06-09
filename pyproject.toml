@@ -23,6 +23,7 @@ dependencies = [
     "narwhals>=2.18.0",
     "pyarrow>=19.0.1",
     "traitlets>=5.14.3",
+    "uvicorn>=0.30",
 ]
 
 [project.scripts]
