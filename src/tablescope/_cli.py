@@ -67,7 +67,7 @@ def load_source(path_str: str):
         return pq.read_table(path)
 
     if suffix in {".csv", ".tsv"}:
-        separator = "\\t" if suffix == ".tsv" else ","
+        separator = "\t" if suffix == ".tsv" else ","
         if pl is not None:
             return pl.scan_csv(path, separator=separator)
         import pyarrow.csv as pacsv
