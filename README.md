@@ -47,11 +47,11 @@ file types: `.parquet`, `.csv`, `.tsv`, `.arrow`/`.feather`/`.ipc`, and
 otherwise pyarrow.
 
 Over SSH, pass `--no-open` and use the printed URL (forward the port, e.g.
-`ssh -L 2718:localhost:2718 host`):
+`ssh -L 6767:localhost:6767 host`):
 
 ```bash
 tablescope data.parquet --no-open
-# tablescope: serving data.parquet at http://localhost:2718
+# tablescope: serving data.parquet at http://localhost:6767
 ```
 
 Other flags: `--port`, `--host`, `--page-size`.

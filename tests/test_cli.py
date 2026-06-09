@@ -76,3 +76,40 @@ def test_load_source_rejects_unknown_extension(tmp_path: Path) -> None:
 def test_load_source_rejects_missing_file(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         load_source(str(tmp_path / "missing.parquet"))
+
+
+def test_bind_socket_counts_upward_when_port_taken() -> None:
+    import socket
+
+    from tablescope._cli import _bind_socket
+
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        taken = blocker.getsockname()[1]
+
+        bound = _bind_socket("127.0.0.1", taken)
+        try:
+            assert bound.getsockname()[1] == taken + 1
+        finally:
+            bound.close()
+    finally:
+        blocker.close()
+
+
+def test_bind_socket_returns_requested_port_when_free() -> None:
+    import socket
+
+    from tablescope._cli import _bind_socket
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    free_port = probe.getsockname()[1]
+    probe.close()
+
+    bound = _bind_socket("127.0.0.1", free_port)
+    try:
+        assert bound.getsockname()[1] == free_port
+    finally:
+        bound.close()

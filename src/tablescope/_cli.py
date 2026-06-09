@@ -98,23 +98,27 @@ def load_source(path_str: str):
 
 
 def _bind_socket(host: str, requested: int) -> socket.socket:
-    """Bind `requested` if usable, otherwise an OS-assigned free port.
+    """Bind `requested`, counting upward from it until a port is free.
 
     The bound socket is handed to uvicorn directly, avoiding the race where
     a probed port is released and grabbed by another process before the
-    server binds it.
+    server binds it. Requesting port 0 yields an OS-assigned port.
     """
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        sock.bind((host, requested))
-    except OSError:
-        if requested == 0:
+    last_error: OSError | None = None
+    end = min(requested + 100, 65536)
+    for port in range(requested, end):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+        except OSError as exc:
             sock.close()
-            raise
-        sock.bind((host, 0))
-    sock.set_inheritable(True)
-    return sock
+            last_error = exc
+            continue
+        sock.set_inheritable(True)
+        return sock
+    msg = f"No free port found in range {requested}-{end - 1}."
+    raise OSError(msg) from last_error
 
 
 def main() -> None:
@@ -132,8 +136,8 @@ def main() -> None:
         "-p",
         "--port",
         type=int,
-        default=2718,
-        help="Port to serve on (default: 2718; a free port is chosen if taken).",
+        default=6767,
+        help="Port to serve on (default: 6767; counts upward if taken).",
     )
     parser.add_argument(
         "--host",
