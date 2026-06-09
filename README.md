@@ -33,6 +33,29 @@ viewer = tablescope.view(lf, page_size=100)
 viewer
 ```
 
+## CLI
+
+To browse a file without writing any Python, run:
+
+```bash
+tablescope data.parquet
+```
+
+This starts a local server, prints its URL, and opens your browser. Supported
+file types: `.parquet`, `.csv`, `.tsv`, `.arrow`/`.feather`/`.ipc`, and
+`.json`/`.ndjson`/`.jsonl`. polars (lazy pushdown) is used when installed,
+otherwise pyarrow.
+
+Over SSH, pass `--no-open` and use the printed URL (forward the port, e.g.
+`ssh -L 2718:localhost:2718 host`):
+
+```bash
+tablescope data.parquet --no-open
+# tablescope: serving data.parquet at http://localhost:2718
+```
+
+Other flags: `--port`, `--host`, `--page-size`.
+
 ## Release
 
 Use the `justfile` to build and validate the package artifacts before

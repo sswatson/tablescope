@@ -5,4 +5,6 @@ __all__ = ["TableEngine", "TableScopeWidget", "view", "widget", "main"]
 
 
 def main() -> None:
-    print("tablescope is a library. Use tablescope.view(...) inside a marimo notebook.")
+    from tablescope._cli import main as _main
+
+    _main()

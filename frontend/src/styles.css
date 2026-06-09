@@ -23,6 +23,8 @@
   padding: 18px;
   font-family: "IBM Plex Sans", "Segoe UI", sans-serif;
   outline: none;
+  box-sizing: border-box;
+  width: 100%;
 }
 
 .tscope-shell[data-theme="dark"] {
