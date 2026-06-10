@@ -21,7 +21,7 @@ dependencies = [
     "anywidget>=0.9.18",
     "marimo>=0.20.4",
     "narwhals>=2.18.0",
-    "pyarrow>=19.0.1",
+    "polars>=1.39.0",
     "traitlets>=5.14.3",
     "uvicorn>=0.30",
 ]
@@ -40,7 +40,6 @@ module-name = "tablescope"
 dev = [
     "hvplot>=0.12.2",
     "marimo[mcp]>=0.20.4",
-    "polars>=1.39.0",
     "pytest>=8.4.2",
     "twine>=6.2.0",
 ]

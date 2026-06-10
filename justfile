@@ -13,6 +13,9 @@ frontend-install:
 frontend-build: frontend-install
     npm run build
 
+install: frontend-build
+    uv tool install . --reinstall
+
 sync:
     uv sync
 

@@ -3,11 +3,27 @@ from __future__ import annotations
 import argparse
 import os
 import socket
+import sys
 import tempfile
 import threading
 import time
 import webbrowser
 from pathlib import Path
+
+# Maps a --format value to the file suffix load_source already understands.
+# stdin has no extension to dispatch on, so we spill it to a temp file with the
+# suffix the named format implies and let the existing readers take over.
+STDIN_FORMAT_SUFFIXES = {
+    "parquet": ".parquet",
+    "csv": ".csv",
+    "tsv": ".tsv",
+    "arrow": ".arrow",
+    "feather": ".feather",
+    "ipc": ".ipc",
+    "json": ".json",
+    "ndjson": ".ndjson",
+    "jsonl": ".jsonl",
+}
 
 # Environment variable the generated notebook reads to locate the data file.
 SOURCE_ENV = "TABLESCOPE_SOURCE"
@@ -43,58 +59,64 @@ if __name__ == "__main__":
 
 
 def load_source(path_str: str):
-    """Load a file into a frame that narwhals can normalize.
+    """Load a file into a polars frame that narwhals can normalize.
 
-    Prefers polars `scan_*` for lazy pushdown when polars is installed; falls
-    back to pyarrow (a hard dependency) otherwise. The chosen reader is decided
-    by the file extension.
+    Uses polars `scan_*` for lazy pushdown where the format supports it. The
+    reader is chosen by the file extension.
     """
     path = Path(path_str)
     if not path.exists():
         raise FileNotFoundError(f"No such file: {path}")
 
     suffix = path.suffix.lower()
-    try:
-        import polars as pl
-    except ImportError:
-        pl = None
+    import polars as pl
 
     if suffix == ".parquet":
-        if pl is not None:
-            return pl.scan_parquet(path)
-        import pyarrow.parquet as pq
-
-        return pq.read_table(path)
+        return pl.scan_parquet(path)
 
     if suffix in {".csv", ".tsv"}:
         separator = "\t" if suffix == ".tsv" else ","
-        if pl is not None:
-            return pl.scan_csv(path, separator=separator)
-        import pyarrow.csv as pacsv
-
-        opts = pacsv.ParseOptions(delimiter=separator)
-        return pacsv.read_csv(path, parse_options=opts)
+        return pl.scan_csv(path, separator=separator)
 
     if suffix in {".arrow", ".feather", ".ipc"}:
-        if pl is not None:
-            return pl.read_ipc(path)
-        import pyarrow.feather as feather
-
-        return feather.read_table(path)
+        return pl.read_ipc(path)
 
     if suffix in {".json", ".ndjson", ".jsonl"}:
-        if pl is not None:
-            if suffix == ".json":
-                return pl.read_json(path)
-            return pl.scan_ndjson(path)
-        import pyarrow.json as pajson
-
-        return pajson.read_json(path)
+        if suffix == ".json":
+            return pl.read_json(path)
+        return pl.scan_ndjson(path)
 
     raise ValueError(
         f"Unsupported file type {suffix!r}. Supported: .parquet, .csv, .tsv, "
         ".arrow/.feather/.ipc, .json/.ndjson/.jsonl."
     )
+
+
+def _spill_stdin(fmt: str, dest_dir: Path) -> Path:
+    """Read piped stdin into a temp file named by the chosen format.
+
+    stdin is read as raw bytes (parquet/arrow are binary), so the file lands
+    byte-identical and load_source can open it by extension just like a path
+    the user passed directly.
+    """
+    suffix = STDIN_FORMAT_SUFFIXES.get(fmt)
+    if suffix is None:
+        supported = ", ".join(sorted(STDIN_FORMAT_SUFFIXES))
+        raise ValueError(f"Unsupported stdin format {fmt!r}. Supported: {supported}.")
+
+    if sys.stdin is None or sys.stdin.isatty():
+        raise ValueError(
+            "Reading from '-' but stdin is a terminal; pipe data in, e.g. "
+            "`... | tablescope -`."
+        )
+
+    data = sys.stdin.buffer.read()
+    if not data:
+        raise ValueError("Reading from '-' but stdin was empty.")
+
+    dest = dest_dir / f"stdin{suffix}"
+    dest.write_bytes(data)
+    return dest
 
 
 def _bind_socket(host: str, requested: int) -> socket.socket:
@@ -130,7 +152,19 @@ def main() -> None:
     )
     parser.add_argument(
         "file",
-        help="Path to a data file (.parquet, .csv, .tsv, .arrow, .json, ...).",
+        help=(
+            "Path to a data file (.parquet, .csv, .tsv, .arrow, .json, ...), "
+            "or '-' to read piped data from stdin (see --format)."
+        ),
+    )
+    parser.add_argument(
+        "--format",
+        default="parquet",
+        choices=sorted(STDIN_FORMAT_SUFFIXES),
+        help=(
+            "Format of data piped to stdin when file is '-' (default: parquet). "
+            "Ignored when reading a real file, which dispatches on extension."
+        ),
     )
     parser.add_argument(
         "-p",
@@ -157,9 +191,20 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    source_path = Path(args.file)
-    if not source_path.exists():
-        parser.error(f"No such file: {source_path}")
+    # The notebook runs in a separate marimo/uvicorn process and reopens the
+    # source by path, so it can't see our stdin. Spill piped data to a temp file
+    # up front and treat it exactly like a file the user named.
+    notebook_dir = Path(tempfile.mkdtemp(prefix="tablescope-"))
+
+    if args.file == "-":
+        try:
+            source_path = _spill_stdin(args.format, notebook_dir)
+        except Exception as exc:  # noqa: BLE001 - surface any read error cleanly
+            parser.error(str(exc))
+    else:
+        source_path = Path(args.file)
+        if not source_path.exists():
+            parser.error(f"No such file: {source_path}")
 
     # Fail fast on unreadable files / unsupported types before starting a server.
     try:
@@ -170,7 +215,6 @@ def main() -> None:
     import uvicorn
     from marimo import create_asgi_app
 
-    notebook_dir = Path(tempfile.mkdtemp(prefix="tablescope-"))
     notebook_path = notebook_dir / "app.py"
     notebook_path.write_text(
         NOTEBOOK_TEMPLATE.format(

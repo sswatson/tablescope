@@ -43,8 +43,8 @@ tablescope data.parquet
 
 This starts a local server, prints its URL, and opens your browser. Supported
 file types: `.parquet`, `.csv`, `.tsv`, `.arrow`/`.feather`/`.ipc`, and
-`.json`/`.ndjson`/`.jsonl`. polars (lazy pushdown) is used when installed,
-otherwise pyarrow.
+`.json`/`.ndjson`/`.jsonl`. Files are read with polars, using lazy pushdown
+where the format allows it.
 
 Over SSH, pass `--no-open` and use the printed URL (forward the port, e.g.
 `ssh -L 6767:localhost:6767 host`):

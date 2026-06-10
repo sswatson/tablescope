@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import pytest
@@ -21,7 +20,7 @@ def _collect_rows(source) -> list[dict]:
     frame = nw.from_native(source, eager_only=False)
     if isinstance(frame, nw.LazyFrame):
         frame = frame.collect()
-    return frame.to_arrow().to_pylist()
+    return frame.rows(named=True)
 
 
 @pytest.fixture
@@ -39,19 +38,6 @@ def csv_file(tmp_path: Path) -> Path:
 
 
 def test_load_source_reads_tsv_with_polars(tsv_file: Path) -> None:
-    source = load_source(str(tsv_file))
-
-    assert _column_names(source) == ["a", "b"]
-    assert _collect_rows(source) == [{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]
-
-
-def test_load_source_reads_tsv_with_pyarrow(
-    tsv_file: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Setting a module's sys.modules entry to None makes `import polars`
-    # raise ImportError, exercising the pyarrow fallback path.
-    monkeypatch.setitem(sys.modules, "polars", None)
-
     source = load_source(str(tsv_file))
 
     assert _column_names(source) == ["a", "b"]

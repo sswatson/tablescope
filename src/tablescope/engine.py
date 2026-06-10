@@ -196,12 +196,15 @@ class TableEngine:
             nw.len().alias("row_count"),
             nw.col(column).count().alias("non_null_count"),
             nw.col(column).null_count().alias("null_count"),
-            nw.col(column).n_unique().alias("distinct_count"),
         ]
 
         if not dtype.is_nested():
+            # min/max aren't defined for list/struct columns, and a distinct
+            # count over nested values isn't meaningful, so all three share the
+            # nested guard rather than computing partial stats.
             exprs.extend(
                 [
+                    nw.col(column).n_unique().alias("distinct_count"),
                     nw.col(column).min().alias("min"),
                     nw.col(column).max().alias("max"),
                 ]
@@ -459,7 +462,7 @@ class TableEngine:
         return frame.collect()
 
     def _rows_from_frame(self, frame: nw.DataFrame[Any]) -> list[dict[str, Any]]:
-        rows = frame.to_arrow().to_pylist()
+        rows = frame.rows(named=True)
         return [self._jsonify_mapping(row) for row in rows]
 
     def _jsonify_mapping(self, value: dict[str, Any]) -> dict[str, Any]:
