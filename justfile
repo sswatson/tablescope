@@ -29,4 +29,4 @@ check-release: frontend-build build
     uvx twine check dist/tablescope-*
 
 publish: frontend-build build
-    uvx --from twine twine upload dist/tablescope-*
+    uvx --from twine twine upload dist/tablescope-* --verbose
