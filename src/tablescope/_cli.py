@@ -9,6 +9,7 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
+from typing import Any
 
 # Maps a --format value to the file suffix load_source already understands.
 # stdin has no extension to dispatch on, so we spill it to a temp file with the
@@ -25,9 +26,14 @@ STDIN_FORMAT_SUFFIXES = {
     "jsonl": ".jsonl",
 }
 
-# Environment variable the generated notebook reads to locate the data file.
+# Environment variables the generated notebook reads to locate the data source.
+# A file source sets TABLESCOPE_SOURCE; a Databricks source sets the
+# DATABRICKS_* trio instead. The notebook picks whichever is present.
 SOURCE_ENV = "TABLESCOPE_SOURCE"
 PAGE_SIZE_ENV = "TABLESCOPE_PAGE_SIZE"
+DATABRICKS_PROFILE_ENV = "TABLESCOPE_DATABRICKS_PROFILE"
+DATABRICKS_TABLE_ENV = "TABLESCOPE_DATABRICKS_TABLE"
+DATABRICKS_QUERY_ENV = "TABLESCOPE_DATABRICKS_QUERY"
 
 # A self-contained marimo notebook. It is served in read-only ("run") mode, so
 # the code is never shown; it only loads the file named by TABLESCOPE_SOURCE and
@@ -45,9 +51,9 @@ def _():
     import os
 
     import tablescope
-    from tablescope._cli import load_source
+    from tablescope._cli import resolve_source
 
-    source = load_source(os.environ["{source_env}"])
+    source = resolve_source(os.environ)
     page_size = int(os.environ.get("{page_size_env}", "100"))
     tablescope.view(source, page_size=page_size)
     return
@@ -92,6 +98,87 @@ def load_source(path_str: str):
     )
 
 
+def load_databricks_source(
+    *,
+    profile: str | None = None,
+    table: str | None = None,
+    query: str | None = None,
+):
+    """Open a Databricks table or query as a lazy Spark DataFrame.
+
+    Returns a Spark Connect DataFrame (via databricks-connect). narwhals treats
+    it as a LazyFrame, so the engine's filter/sort/limit pushdown reaches Spark
+    and the table is never fully materialized. Exactly one of `table`/`query`
+    must be given.
+    """
+    if (table is None) == (query is None):
+        raise ValueError("Provide exactly one of table= or query= for a Databricks source.")
+
+    try:
+        from databricks.connect import DatabricksSession
+    except ImportError as exc:  # pragma: no cover - depends on optional extra
+        raise ImportError(
+            "Databricks sources require the 'databricks' extra. Install with "
+            "`pip install tablescope[databricks]`."
+        ) from exc
+
+    _quiet_spark_connect_rpc_logging()
+
+    builder = DatabricksSession.builder
+    if profile:
+        # databricks-connect reads host + auth from the named ~/.databrickscfg
+        # profile (the same profiles `databricks auth login -p <name>` writes).
+        builder = builder.profile(profile)
+    spark = builder.getOrCreate()
+
+    if table is not None:
+        return spark.table(table)
+    return spark.sql(query)
+
+
+def _quiet_spark_connect_rpc_logging() -> None:
+    """Stop Spark Connect from logging expected query-resolution errors.
+
+    Spark Connect's client logs *every* gRPC error via
+    ``logger.exception("GRPC Error received")`` on the
+    ``pyspark.sql.connect.logging`` logger (see pyspark's client/core.py), at
+    ERROR level with a full stack trace. That fires for ordinary user mistakes
+    too — e.g. a derived-column expression referencing a column that doesn't
+    exist. tablescope already catches that exception and surfaces it in the
+    browser, so the terminal copy is pure duplication that buries genuine
+    server errors.
+
+    This logger is *disabled by default* in pyspark (it only turns on when
+    SPARK_CONNECT_LOG_LEVEL is set), but databricks-connect enables it. We
+    restore the upstream default of disabling it. Other pyspark loggers are
+    untouched, so real infrastructure problems (auth, connectivity) still show
+    up via their normal channels.
+    """
+    import logging
+
+    logging.getLogger("pyspark.sql.connect.logging").disabled = True
+
+
+def resolve_source(env: dict[str, str] | Any):
+    """Reopen the source described by environment variables in the notebook.
+
+    The CLI sets either TABLESCOPE_SOURCE (a file path) or the Databricks trio.
+    The generated notebook runs in a separate process and calls this to rebuild
+    the source it should display.
+    """
+    profile = env.get(DATABRICKS_PROFILE_ENV)
+    table = env.get(DATABRICKS_TABLE_ENV)
+    query = env.get(DATABRICKS_QUERY_ENV)
+    if table or query:
+        return load_databricks_source(
+            profile=profile or None,
+            table=table or None,
+            query=query or None,
+        )
+
+    return load_source(env[SOURCE_ENV])
+
+
 def _spill_stdin(fmt: str, dest_dir: Path) -> Path:
     """Read piped stdin into a temp file named by the chosen format.
 
@@ -117,6 +204,21 @@ def _spill_stdin(fmt: str, dest_dir: Path) -> Path:
     dest = dest_dir / f"stdin{suffix}"
     dest.write_bytes(data)
     return dest
+
+
+def _parse_source(raw: str) -> str:
+    """Parse a '<backend>:<profile>' source, returning the Databricks profile.
+
+    Only the 'databricks' backend exists today. 'databricks' alone (no colon)
+    means the default profile, represented as an empty name.
+    """
+    backend, _, name = raw.partition(":")
+    if backend != "databricks":
+        raise ValueError(
+            f"Unsupported source backend {backend!r}. Only 'databricks' is "
+            "supported, e.g. --source databricks:dev."
+        )
+    return name
 
 
 def _bind_socket(host: str, requested: int) -> socket.socket:
@@ -152,9 +254,35 @@ def main() -> None:
     )
     parser.add_argument(
         "file",
+        nargs="?",
         help=(
             "Path to a data file (.parquet, .csv, .tsv, .arrow, .json, ...), "
-            "or '-' to read piped data from stdin (see --format)."
+            "or '-' to read piped data from stdin (see --format). Omit when "
+            "using --table/--query to read from Databricks."
+        ),
+    )
+    parser.add_argument(
+        "--source",
+        help=(
+            "Remote data source, as '<backend>:<profile>'. Only 'databricks' "
+            "is supported, e.g. --source databricks:dev selects the Databricks "
+            "CLI profile 'dev'. Use 'databricks' alone for the default profile. "
+            "Required with --table/--query."
+        ),
+    )
+    query_group = parser.add_mutually_exclusive_group()
+    query_group.add_argument(
+        "--table",
+        help=(
+            "Fully-qualified Databricks table to view, e.g. "
+            "catalog.schema.table. Requires --source."
+        ),
+    )
+    query_group.add_argument(
+        "--query",
+        help=(
+            "SQL query to run against Databricks; the result is viewed lazily. "
+            "Requires --source."
         ),
     )
     parser.add_argument(
@@ -191,39 +319,81 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    is_databricks = bool(args.table or args.query)
+
     # The notebook runs in a separate marimo/uvicorn process and reopens the
-    # source by path, so it can't see our stdin. Spill piped data to a temp file
-    # up front and treat it exactly like a file the user named.
+    # source itself, so it can't see our stdin. For a file source, spill piped
+    # data to a temp file up front and treat it like a named file. The
+    # generated notebook is written to this dir either way.
     notebook_dir = Path(tempfile.mkdtemp(prefix="tablescope-"))
 
-    if args.file == "-":
+    # Env handed to the notebook process. We pass a copy through to uvicorn's
+    # subprocess via os.environ below; collect the source-locating vars here.
+    source_env: dict[str, str] = {}
+
+    if is_databricks:
+        if args.file is not None:
+            parser.error("Give a file or --table/--query, not both.")
+        if args.source is None:
+            parser.error("--table/--query require --source (e.g. --source databricks:dev).")
         try:
-            source_path = _spill_stdin(args.format, notebook_dir)
-        except Exception as exc:  # noqa: BLE001 - surface any read error cleanly
+            profile_name = _parse_source(args.source)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+        if args.table:
+            source_env[DATABRICKS_TABLE_ENV] = args.table
+            description = f"databricks table {args.table}"
+        else:
+            source_env[DATABRICKS_QUERY_ENV] = args.query
+            description = "databricks query"
+        if profile_name:
+            source_env[DATABRICKS_PROFILE_ENV] = profile_name
+
+        # Fail fast: open the source here so auth/permission/typo errors surface
+        # at the prompt instead of inside the served notebook.
+        try:
+            load_databricks_source(
+                profile=profile_name or None,
+                table=args.table or None,
+                query=args.query or None,
+            )
+        except Exception as exc:  # noqa: BLE001 - surface any connection error cleanly
             parser.error(str(exc))
     else:
-        source_path = Path(args.file)
-        if not source_path.exists():
-            parser.error(f"No such file: {source_path}")
+        if args.source is not None:
+            parser.error("--source only applies to --table/--query.")
+        if args.file is None:
+            parser.error("Provide a data file, or --table/--query with --source.")
 
-    # Fail fast on unreadable files / unsupported types before starting a server.
-    try:
-        load_source(str(source_path))
-    except Exception as exc:  # noqa: BLE001 - surface any reader error cleanly
-        parser.error(str(exc))
+        if args.file == "-":
+            try:
+                source_path = _spill_stdin(args.format, notebook_dir)
+            except Exception as exc:  # noqa: BLE001 - surface any read error cleanly
+                parser.error(str(exc))
+        else:
+            source_path = Path(args.file)
+            if not source_path.exists():
+                parser.error(f"No such file: {source_path}")
+
+        # Fail fast on unreadable files / unsupported types before serving.
+        try:
+            load_source(str(source_path))
+        except Exception as exc:  # noqa: BLE001 - surface any reader error cleanly
+            parser.error(str(exc))
+
+        source_env[SOURCE_ENV] = str(source_path.resolve())
+        description = str(source_path)
 
     import uvicorn
     from marimo import create_asgi_app
 
     notebook_path = notebook_dir / "app.py"
     notebook_path.write_text(
-        NOTEBOOK_TEMPLATE.format(
-            source_env=SOURCE_ENV,
-            page_size_env=PAGE_SIZE_ENV,
-        )
+        NOTEBOOK_TEMPLATE.format(page_size_env=PAGE_SIZE_ENV)
     )
 
-    os.environ[SOURCE_ENV] = str(source_path.resolve())
+    os.environ.update(source_env)
     os.environ[PAGE_SIZE_ENV] = str(args.page_size)
 
     host = args.host
@@ -238,7 +408,7 @@ def main() -> None:
 
     # Flush immediately: when piped over SSH (no TTY) stdout is block-buffered,
     # and the URL is the whole point of the message, so it must not wait for exit.
-    print(f"tablescope: serving {source_path} at {url}", flush=True)
+    print(f"tablescope: serving {description} at {url}", flush=True)
     print("Press Ctrl+C to stop.", flush=True)
 
     if not args.no_open:
@@ -255,6 +425,13 @@ def main() -> None:
 
     config = uvicorn.Config(asgi_app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
+
+    # The notebook runs in this same process, so its widget can stop this
+    # server when the in-page "Stop server" button is clicked.
+    from tablescope._server_control import register_server
+
+    register_server(server)
+
     try:
         server.run(sockets=[sock])
     except KeyboardInterrupt:

@@ -11,6 +11,8 @@ type ColumnMeta = {
   is_numeric: boolean;
   is_temporal: boolean;
   is_nested: boolean;
+  is_derived?: boolean;
+  expr?: string | null;
 };
 
 type ColumnLayout = {
@@ -67,6 +69,22 @@ type ValueCountsResponse = {
   column: string;
   limit: number;
   values: Array<Record<string, unknown>>;
+};
+
+type HistogramBin = {
+  left: number;
+  right: number;
+  count: number;
+  // Present for temporal columns: ISO-string labels for the bin edges.
+  left_label?: string;
+  right_label?: string;
+};
+
+type HistogramResponse = {
+  column: string;
+  bin_count: number;
+  is_temporal: boolean;
+  bins: HistogramBin[];
 };
 
 type AnyModel = {
@@ -137,6 +155,53 @@ function formatValue(value: unknown, dtype?: string) {
     return JSON.stringify(value);
   }
   return String(value);
+}
+
+// Compact, span-aware formatting for histogram axis labels, which must stay
+// short in the narrow sidebar. The resolution is chosen from the total span so
+// adjacent edges stay distinguishable without printing redundant precision.
+const SECOND = 1000;
+const MINUTE = 60 * SECOND;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+function formatTemporalAxisLabel(iso: string | undefined, spanMs: number): string {
+  if (!iso) {
+    return "";
+  }
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso;
+  }
+  let options: Intl.DateTimeFormatOptions;
+  if (spanMs >= 3 * 365 * DAY) {
+    options = { year: "numeric" };
+  } else if (spanMs >= 60 * DAY) {
+    options = { year: "numeric", month: "short" };
+  } else if (spanMs >= 2 * DAY) {
+    options = { month: "short", day: "numeric" };
+  } else if (spanMs >= 2 * MINUTE) {
+    options = { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" };
+  } else {
+    options = { hour: "2-digit", minute: "2-digit", second: "2-digit" };
+  }
+  return new Intl.DateTimeFormat(undefined, options).format(date);
+}
+
+function formatNumericAxisLabel(value: number): string {
+  if (!Number.isFinite(value)) {
+    return String(value);
+  }
+  // Compact notation keeps large magnitudes short (1.2M, 3.4k) while small
+  // values keep a few significant digits.
+  const magnitude = Math.abs(value);
+  if (magnitude !== 0 && (magnitude >= 1e5 || magnitude < 1e-3)) {
+    return new Intl.NumberFormat(undefined, {
+      notation: "compact",
+      maximumSignificantDigits: 3,
+    }).format(value);
+  }
+  return new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 }).format(value);
 }
 
 function formatPreviewValue(value: unknown) {
@@ -268,7 +333,7 @@ function IconFilter() {
 function App(props: { model: AnyModel }) {
   const initial = props.model.get("initial_payload") ?? {};
   const initialRows = initial.rows as FetchRowsResponse;
-  const columns = (initial.columns ?? []) as ColumnMeta[];
+  const [columns, setColumns] = createSignal<ColumnMeta[]>((initial.columns ?? []) as ColumnMeta[]);
   const pageSize = Number(props.model.get("page_size") ?? initial.page_size ?? 100);
   const initialTotalRows = Number(props.model.get("total_rows") ?? initial.total_rows ?? 0);
   const supportsRandomAccess = Boolean(
@@ -279,13 +344,29 @@ function App(props: { model: AnyModel }) {
 
   const [sorting, setSorting] = createSignal<Array<{ id: string; desc: boolean }>>([]);
   const [columnLayout, setColumnLayout] = createSignal<ColumnLayout[]>(
-    columns.map((column) => ({ name: column.name, hidden: false })),
+    columns().map((column) => ({ name: column.name, hidden: false })),
   );
-  const [selectedColumn, setSelectedColumn] = createSignal<string>(columns[0]?.name ?? "");
+  const [selectedColumn, setSelectedColumn] = createSignal<string>(columns()[0]?.name ?? "");
   const [activeRowIndex, setActiveRowIndex] = createSignal(initialRows?.offset ?? 0);
   const [previewOpen, setPreviewOpen] = createSignal(false);
   const [helpOpen, setHelpOpen] = createSignal(false);
   const [columnsOpen, setColumnsOpen] = createSignal(false);
+  const [addColumnOpen, setAddColumnOpen] = createSignal(false);
+  // When set, the popover edits an existing derived column instead of adding a
+  // new one; the name is fixed and the expression is replaced.
+  const [editColumnName, setEditColumnName] = createSignal<string | null>(null);
+  const [newColumnName, setNewColumnName] = createSignal("");
+  const [newColumnExpr, setNewColumnExpr] = createSignal("");
+  const [addColumnError, setAddColumnError] = createSignal("");
+  const [addColumnPending, setAddColumnPending] = createSignal(false);
+  // Column-name autocomplete inside the expression textarea. `exprCaret` is the
+  // caret offset at which the current `col("…` token began, so accepting a
+  // suggestion knows what slice of text to replace.
+  const [completionActive, setCompletionActive] = createSignal(false);
+  const [completionMatches, setCompletionMatches] = createSignal<string[]>([]);
+  const [completionIndex, setCompletionIndex] = createSignal(0);
+  let exprRef: HTMLTextAreaElement | undefined;
+  let newColumnNameRef: HTMLInputElement | undefined;
   const [filterMenuColumn, setFilterMenuColumn] = createSignal("");
   const [shortcutScopeActive, setShortcutScopeActive] = createSignal(false);
   const [filters, setFilters] = createSignal<FilterSpec[]>([]);
@@ -296,6 +377,7 @@ function App(props: { model: AnyModel }) {
   const [loadedPages, setLoadedPages] = createSignal<Set<number>>(new Set());
   const [loadingPages, setLoadingPages] = createSignal<Set<number>>(new Set());
   const [error, setError] = createSignal<string>("");
+  const [serverStopped, setServerStopped] = createSignal(false);
   const [theme, setTheme] = createSignal<"light" | "dark">(detectTheme());
   const [totalRows, setTotalRows] = createSignal(initialTotalRows);
 
@@ -303,7 +385,7 @@ function App(props: { model: AnyModel }) {
   let scrollRef: HTMLDivElement | undefined;
   let filterValueRef: HTMLInputElement | undefined;
 
-  const columnByName = createMemo(() => new Map(columns.map((column) => [column.name, column])));
+  const columnByName = createMemo(() => new Map(columns().map((column) => [column.name, column])));
   const orderedColumns = createMemo(() =>
     columnLayout()
       .map((state) => {
@@ -522,6 +604,7 @@ function App(props: { model: AnyModel }) {
     setActiveRowIndex(0);
     rowVirtualizer.scrollToIndex(0, { align: "start" });
     await loadPage(0, true);
+    restoreShellFocus();
   };
 
   const toggleSort = async (columnId: string, descending: boolean, multi: boolean) => {
@@ -595,6 +678,18 @@ function App(props: { model: AnyModel }) {
     setColumnsOpen((value) => !value);
   };
 
+  const stopServer = async () => {
+    // Flip the page to its stopped state immediately: the server tears the
+    // connection down right after acking, so we shouldn't wait on the reply.
+    setServerStopped(true);
+    try {
+      await rpc.call("stop_server", {});
+    } catch {
+      // The websocket closing as the server exits can reject this; the page is
+      // already in its stopped state, which is the outcome we want.
+    }
+  };
+
   const inspectCurrentColumn = () => {
     const column = selectedColumn();
     if (!column) {
@@ -666,6 +761,20 @@ function App(props: { model: AnyModel }) {
     shellRef?.focus({ preventScroll: true });
   };
 
+  // After a transform (sort/filter/derived column) the control that triggered
+  // it — a button or input inside a popover — is often unmounted mid-operation,
+  // which drops DOM focus to <body>. The shortcut scope flag would keep our own
+  // handlers working, but browser extensions (e.g. Vimium) key off real DOM
+  // focus, so we reclaim it for the shell. Only when focus actually fell out of
+  // the widget, so we never yank it away from an input the user is still using.
+  const restoreShellFocus = () => {
+    const active = typeof document !== "undefined" ? document.activeElement : null;
+    const focusInsideWidget = Boolean(active && shellRef?.contains(active) && active !== shellRef);
+    if (!focusInsideWidget) {
+      focusWidget();
+    }
+  };
+
   const isShortcutContextActive = () => {
     const activeElement = typeof document !== "undefined" ? document.activeElement : null;
     return shortcutScopeActive() || Boolean(activeElement && shellRef?.contains(activeElement));
@@ -679,6 +788,178 @@ function App(props: { model: AnyModel }) {
     setActiveRowIndex(0);
     rowVirtualizer.scrollToIndex(0, { align: "start" });
     await loadPage(0, true, nextFilters);
+    restoreShellFocus();
+  };
+
+  // A derived-column mutation changed the backend frame, so every cached row
+  // is missing or has a stale value for the affected column. Drop the row and
+  // profile caches and refetch the page around the active row.
+  const reloadAfterDerivedChange = async () => {
+    setRowsByIndex(new Map());
+    setLoadedPages(new Set());
+    setLoadingPages(new Set());
+    setDescribeCache(new Map());
+    setValueCountsCache(new Map());
+    setHistogramCache(new Map());
+    await loadPage(Math.floor(activeRowIndex() / pageSize) * pageSize, true);
+    restoreShellFocus();
+  };
+
+  // Matches an unclosed column-name string at the end of the text before the
+  // caret: `col("foo`, `pl.col('ba`, `nw.col("`. Captures the quote char and
+  // the partial name typed so far.
+  const COLUMN_TOKEN = /(?:^|[^.\w])(?:pl\.|nw\.)?col\(\s*(["'])([^"']*)$/;
+
+  const closeCompletion = () => {
+    setCompletionActive(false);
+    setCompletionMatches([]);
+    setCompletionIndex(0);
+  };
+
+  // All names a `col(...)` reference can resolve to: source columns plus any
+  // derived columns added so far (a later derived column can reference one).
+  const completionPool = () => columns().map((column) => column.name);
+
+  const refreshCompletion = (textarea: HTMLTextAreaElement) => {
+    const caret = textarea.selectionStart ?? textarea.value.length;
+    // Only suggest when there is no selection and the caret sits at the end of
+    // an open col("… token.
+    if (caret !== (textarea.selectionEnd ?? caret)) {
+      closeCompletion();
+      return;
+    }
+    const before = textarea.value.slice(0, caret);
+    const match = before.match(COLUMN_TOKEN);
+    if (!match) {
+      closeCompletion();
+      return;
+    }
+    const partial = match[2].toLowerCase();
+    const matches = completionPool().filter((name) =>
+      name.toLowerCase().includes(partial),
+    );
+    // Prefix matches first, then the rest, so `fo` surfaces `foo` above `info`.
+    matches.sort((a, b) => {
+      const aPrefix = a.toLowerCase().startsWith(partial) ? 0 : 1;
+      const bPrefix = b.toLowerCase().startsWith(partial) ? 0 : 1;
+      return aPrefix - bPrefix || a.localeCompare(b);
+    });
+    if (matches.length === 0) {
+      closeCompletion();
+      return;
+    }
+    setCompletionMatches(matches.slice(0, 12));
+    setCompletionIndex(0);
+    setCompletionActive(true);
+  };
+
+  const acceptCompletion = (name: string) => {
+    const textarea = exprRef;
+    if (!textarea) {
+      return;
+    }
+    const caret = textarea.selectionStart ?? textarea.value.length;
+    const before = textarea.value.slice(0, caret);
+    const after = textarea.value.slice(caret);
+    const match = before.match(COLUMN_TOKEN);
+    if (!match) {
+      closeCompletion();
+      return;
+    }
+    const quote = match[1];
+    // Replace the partial name with the full one and close the quote, unless
+    // the user already typed a closing quote right after the caret.
+    const partialStart = before.length - match[2].length;
+    const closing = after.startsWith(quote) ? "" : quote;
+    const next = before.slice(0, partialStart) + name + closing + after;
+    setNewColumnExpr(next);
+    closeCompletion();
+
+    // Restore the caret just past the inserted name (before any closing quote
+    // we added) once Solid has flushed the new value.
+    const nextCaret = partialStart + name.length + closing.length;
+    queueMicrotask(() => {
+      textarea.focus();
+      textarea.setSelectionRange(nextCaret, nextCaret);
+    });
+  };
+
+  const openAddColumn = () => {
+    setColumnsOpen(false);
+    setFilterMenuColumn("");
+    setEditColumnName(null);
+    setNewColumnName("");
+    setNewColumnExpr("");
+    setAddColumnError("");
+    closeCompletion();
+    setAddColumnOpen((value) => !value);
+  };
+
+  const openEditColumn = (column: ColumnMeta) => {
+    focusWidget();
+    setColumnsOpen(false);
+    setFilterMenuColumn("");
+    setEditColumnName(column.name);
+    setNewColumnName(column.name);
+    setNewColumnExpr(column.expr ?? "");
+    setAddColumnError("");
+    closeCompletion();
+    setAddColumnOpen(true);
+  };
+
+  const submitNewColumn = async () => {
+    const editing = editColumnName();
+    const name = editing ?? newColumnName().trim();
+    const expr = newColumnExpr().trim();
+    if (!name || !expr || addColumnPending()) {
+      return;
+    }
+
+    setAddColumnPending(true);
+    setAddColumnError("");
+    try {
+      const response = await rpc.call<{ column: ColumnMeta }>(
+        editing ? "update_column" : "add_column",
+        { name, expr },
+      );
+      const column = response.column;
+      if (editing) {
+        setColumns((current) =>
+          current.map((item) => (item.name === column.name ? column : item)),
+        );
+      } else {
+        setColumns((current) => [...current, column]);
+        setColumnLayout((current) => [...current, { name: column.name, hidden: false }]);
+      }
+      setSelectedColumn(column.name);
+      setAddColumnOpen(false);
+      setEditColumnName(null);
+      setNewColumnName("");
+      setNewColumnExpr("");
+      await reloadAfterDerivedChange();
+    } catch (cause) {
+      setAddColumnError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setAddColumnPending(false);
+    }
+  };
+
+  const removeDerivedColumn = async (name: string) => {
+    try {
+      await rpc.call("remove_column", { name });
+      setColumns((current) => current.filter((item) => item.name !== name));
+      setColumnLayout((current) => current.filter((item) => item.name !== name));
+      if (selectedColumn() === name) {
+        setSelectedColumn(visibleColumnNames()[0] ?? "");
+      }
+      if (editColumnName() === name) {
+        setAddColumnOpen(false);
+        setEditColumnName(null);
+      }
+      await reloadAfterDerivedChange();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    }
   };
 
   const applyFilterForOpenColumn = async () => {
@@ -699,20 +980,23 @@ function App(props: { model: AnyModel }) {
       value_to: filterOperator() === "between" ? filterValueTo() : undefined,
     };
 
+    // Close the popover before awaiting so its input unmounts now; the focus
+    // restoration inside applyFiltersAndReload then sees focus has dropped to
+    // <body> and reclaims it for the shell.
+    setFilterMenuColumn("");
     await applyFiltersAndReload([
       ...filters().filter((item) => item.column !== column),
       nextFilter,
     ]);
-    setFilterMenuColumn("");
   };
 
   const clearFilter = async (column: string) => {
     setFilterValue("");
     setFilterValueTo("");
-    await applyFiltersAndReload(filters().filter((item) => item.column !== column));
     if (filterMenuColumn() === column) {
       setFilterMenuColumn("");
     }
+    await applyFiltersAndReload(filters().filter((item) => item.column !== column));
   };
 
   const ensureRangeLoaded = () => {
@@ -842,6 +1126,9 @@ function App(props: { model: AnyModel }) {
       if (!target.closest(".tscope-columns-popover") && !target.closest(".tscope-columns-button")) {
         setColumnsOpen(false);
       }
+      if (!target.closest(".tscope-addcol-popover") && !target.closest(".tscope-addcol-button")) {
+        setAddColumnOpen(false);
+      }
     };
 
     const element = shellRef;
@@ -857,6 +1144,11 @@ function App(props: { model: AnyModel }) {
   const [describeCache, setDescribeCache] = createSignal<Map<string, DescribeColumnResponse>>(new Map());
   const [valueCountsCache, setValueCountsCache] = createSignal<Map<string, ValueCountsResponse>>(new Map());
   const [profileLoading, setProfileLoading] = createSignal(false);
+  // Histograms are fetched on demand (after a profile is loaded), not as part
+  // of fetchProfile, so they have their own cache and loading flag.
+  const HISTOGRAM_BIN_COUNT = 20;
+  const [histogramCache, setHistogramCache] = createSignal<Map<string, HistogramResponse>>(new Map());
+  const [histogramLoading, setHistogramLoading] = createSignal(false);
 
   const selectedCacheKey = createMemo(() => {
     const column = selectedColumn();
@@ -909,6 +1201,54 @@ function App(props: { model: AnyModel }) {
     const key = selectedCacheKey();
     return key ? valueCountsCache().get(key) ?? null : null;
   });
+
+  // Only meaningful once a profile has loaded, and only for numeric or temporal
+  // columns (the engine bins both; other dtypes are rejected).
+  const canShowHistogram = createMemo(() => {
+    const result = describeResult();
+    return Boolean(result && (result.is_numeric || result.is_temporal));
+  });
+
+  const histogramResult = createMemo(() => {
+    const key = selectedCacheKey();
+    return key ? histogramCache().get(key) ?? null : null;
+  });
+
+  const fetchHistogram = (column: string) => {
+    const cacheKey = profileCacheKey(column);
+    if (histogramCache().has(cacheKey) || histogramLoading()) {
+      return;
+    }
+    setHistogramLoading(true);
+    rpc
+      .call<HistogramResponse>("histogram", {
+        column,
+        bin_count: HISTOGRAM_BIN_COUNT,
+        filters: filterPayload(),
+      })
+      .then((histogram) => {
+        setHistogramCache((prev) => {
+          const next = new Map(prev);
+          next.set(cacheKey, histogram);
+          return next;
+        });
+      })
+      .catch((cause) => {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      })
+      .finally(() => {
+        setHistogramLoading(false);
+      });
+  };
+
+  const loadHistogramForCurrentColumn = () => {
+    const column = selectedColumn();
+    // Guard: histogram is an extension of the loaded profile, numeric only.
+    if (!column || !canShowHistogram()) {
+      return;
+    }
+    fetchHistogram(column);
+  };
 
   const visibleRows = createMemo(() =>
     rowVirtualizer.getVirtualItems().map((virtualRow) => ({
@@ -979,7 +1319,10 @@ function App(props: { model: AnyModel }) {
     } else if (event.key === "i" && selectedColumn()) {
       event.preventDefault();
       inspectCurrentColumn();
-    } else if (event.key === "d" && selectedColumn()) {
+    } else if (event.key === "b" && canShowHistogram()) {
+      event.preventDefault();
+      loadHistogramForCurrentColumn();
+    } else if (event.key === "m" && selectedColumn()) {
       event.preventDefault();
       hideSelectedColumn();
     } else if (event.key === "f" && selectedColumn()) {
@@ -993,6 +1336,13 @@ function App(props: { model: AnyModel }) {
     } else if (event.key === "v") {
       event.preventDefault();
       setPreviewOpen(true);
+    } else if (event.key === "c") {
+      event.preventDefault();
+      if (!addColumnOpen()) {
+        openAddColumn();
+      }
+      // Focus the name input after Solid renders the popover.
+      queueMicrotask(() => newColumnNameRef?.focus());
     } else if (event.key === "?") {
       event.preventDefault();
       setHelpOpen(true);
@@ -1028,7 +1378,7 @@ function App(props: { model: AnyModel }) {
         <div class="tscope-titleblock">
           <div class="tscope-eyebrow">tablescope {version}</div>
           <p>
-            {new Intl.NumberFormat().format(totalRows())} rows, {visibleColumns().length}/{columns.length} columns visible
+            {new Intl.NumberFormat().format(totalRows())} rows, {visibleColumns().length}/{columns().length} columns visible
             <Show when={visibleColumns().length > maxVisibleColumns()}>
               {" "}(showing {columnWindowRange().start + 1}–{columnWindowRange().end} of {columnWindowRange().total}, use h/l to pan)
             </Show>
@@ -1058,7 +1408,7 @@ function App(props: { model: AnyModel }) {
               >
                 <div class="tscope-popover-head">
                   <strong>Columns</strong>
-                  <span>{visibleColumns().length}/{columns.length} visible</span>
+                  <span>{visibleColumns().length}/{columns().length} visible</span>
                 </div>
                 <div class="tscope-column-list">
                   <For each={orderedColumns()}>
@@ -1115,7 +1465,28 @@ function App(props: { model: AnyModel }) {
                           onClick={() => setSelectedColumn(column.name)}
                         >
                           {column.name}
+                          <Show when={column.is_derived}>
+                            <span class="tscope-derived-badge" title="Derived column">fx</span>
+                          </Show>
                         </button>
+                        <Show when={column.is_derived}>
+                          <button
+                            type="button"
+                            class="tscope-button tscope-button-ghost"
+                            title={`Edit expression for ${column.name}`}
+                            onClick={() => openEditColumn(column)}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            class="tscope-button tscope-button-ghost"
+                            title={`Remove derived column ${column.name}`}
+                            onClick={() => void removeDerivedColumn(column.name)}
+                          >
+                            Remove
+                          </button>
+                        </Show>
                         <button
                           type="button"
                           class="tscope-button tscope-button-ghost"
@@ -1130,6 +1501,156 @@ function App(props: { model: AnyModel }) {
               </div>
             </Show>
           </div>
+          <div class="tscope-popover-wrap">
+            <button
+              type="button"
+              class="tscope-button tscope-addcol-button"
+              title="Add a derived column (c)"
+              on:mousedown={(event: MouseEvent) => {
+                event.stopPropagation();
+                focusWidget();
+              }}
+              on:click={(event: MouseEvent) => {
+                event.stopPropagation();
+                openAddColumn();
+              }}
+            >
+              + Column
+            </button>
+            <Show when={addColumnOpen()}>
+              <div
+                class="tscope-addcol-popover"
+                on:mousedown={(event: MouseEvent) => event.stopPropagation()}
+              >
+                <div class="tscope-popover-head">
+                  <strong>{editColumnName() ? `Edit ${editColumnName()}` : "New column"}</strong>
+                  <button
+                    type="button"
+                    class="tscope-button tscope-button-ghost"
+                    onClick={() => setAddColumnOpen(false)}
+                  >
+                    Close
+                  </button>
+                </div>
+                <div class="tscope-addcol-form">
+                  <Show when={!editColumnName()}>
+                    <input
+                      ref={(el: HTMLInputElement) => { newColumnNameRef = el; }}
+                      type="text"
+                      placeholder="column name"
+                      value={newColumnName()}
+                      onInput={(event) => setNewColumnName(event.currentTarget.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          void submitNewColumn();
+                        } else if (event.key === "Escape") {
+                          event.preventDefault();
+                          setAddColumnOpen(false);
+                          focusWidget();
+                        }
+                      }}
+                    />
+                  </Show>
+                  <div class="tscope-addcol-expr">
+                    <textarea
+                      ref={(el: HTMLTextAreaElement) => { exprRef = el; }}
+                      rows={2}
+                      placeholder={'expression, e.g. col("a") + 1'}
+                      value={newColumnExpr()}
+                      onInput={(event) => {
+                        setNewColumnExpr(event.currentTarget.value);
+                        refreshCompletion(event.currentTarget);
+                      }}
+                      onClick={(event) => refreshCompletion(event.currentTarget)}
+                      onKeyDown={(event) => {
+                        if (completionActive()) {
+                          if (event.key === "ArrowDown") {
+                            event.preventDefault();
+                            setCompletionIndex(
+                              (index) => (index + 1) % completionMatches().length,
+                            );
+                            return;
+                          }
+                          if (event.key === "ArrowUp") {
+                            event.preventDefault();
+                            const count = completionMatches().length;
+                            setCompletionIndex((index) => (index - 1 + count) % count);
+                            return;
+                          }
+                          if (event.key === "Enter" || event.key === "Tab") {
+                            event.preventDefault();
+                            acceptCompletion(completionMatches()[completionIndex()]);
+                            return;
+                          }
+                          if (event.key === "Escape") {
+                            event.preventDefault();
+                            closeCompletion();
+                            return;
+                          }
+                        }
+                        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                          event.preventDefault();
+                          void submitNewColumn();
+                        } else if (event.key === "Escape") {
+                          event.preventDefault();
+                          setAddColumnOpen(false);
+                          focusWidget();
+                        }
+                      }}
+                    />
+                    <Show when={completionActive()}>
+                      <ul class="tscope-completion-list">
+                        <For each={completionMatches()}>
+                          {(name, index) => (
+                            <li
+                              class="tscope-completion-item"
+                              classList={{ "is-active": index() === completionIndex() }}
+                              // mousedown (not click) so the textarea keeps focus
+                              // and the caret restore in acceptCompletion works.
+                              on:mousedown={(event: MouseEvent) => {
+                                event.preventDefault();
+                                acceptCompletion(name);
+                              }}
+                              onMouseEnter={() => setCompletionIndex(index())}
+                            >
+                              {name}
+                            </li>
+                          )}
+                        </For>
+                      </ul>
+                    </Show>
+                  </div>
+                  <div class="tscope-addcol-hint">
+                    <code>col</code>, <code>lit</code>, <code>when</code>, <code>pl</code>, <code>nw</code> in scope. Cmd/Ctrl+Enter to {editColumnName() ? "save" : "add"}.
+                  </div>
+                  <Show when={addColumnError()}>
+                    <div class="tscope-addcol-error">{addColumnError()}</div>
+                  </Show>
+                  <div class="tscope-filter-actions">
+                    <button
+                      type="button"
+                      class="tscope-button"
+                      disabled={
+                        addColumnPending() ||
+                        (!editColumnName() && newColumnName().trim() === "") ||
+                        newColumnExpr().trim() === ""
+                      }
+                      onClick={() => void submitNewColumn()}
+                    >
+                      {addColumnPending()
+                        ? editColumnName()
+                          ? "Saving…"
+                          : "Adding…"
+                        : editColumnName()
+                          ? "Save"
+                          : "Add column"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </Show>
+          </div>
           <button
             type="button"
             class="tscope-help-button"
@@ -1137,6 +1658,16 @@ function App(props: { model: AnyModel }) {
             onClick={() => setHelpOpen(true)}
           >
             ?
+          </button>
+          <button
+            type="button"
+            class="tscope-button tscope-stop-button"
+            title="Stop the tablescope server"
+            disabled={serverStopped()}
+            on:mousedown={(event: MouseEvent) => event.stopPropagation()}
+            onClick={() => void stopServer()}
+          >
+            ⏻ Stop server
           </button>
         </div>
       </div>
@@ -1468,6 +1999,92 @@ function App(props: { model: AnyModel }) {
               </Show>
           </div>
 
+          <Show when={canShowHistogram()}>
+            <div class="tscope-panel">
+              <div class="tscope-panel-head">
+                <div class="tscope-panel-eyebrow">Histogram</div>
+                <button
+                  type="button"
+                  class="tscope-button"
+                  disabled={histogramLoading()}
+                  onClick={() => loadHistogramForCurrentColumn()}
+                >
+                  {histogramLoading() ? "Binning…" : histogramResult() ? "Refresh" : "Show bins"}
+                </button>
+              </div>
+              <Show
+                when={histogramResult()}
+                fallback={<div class="tscope-muted">{histogramLoading() ? "Computing bins…" : "Press b to bin values."}</div>}
+              >
+                {(response) => {
+                  const bins = createMemo(() => response().bins);
+                  const maxCount = createMemo(() =>
+                    Math.max(1, ...bins().map((bin) => Number(bin.count ?? 0))),
+                  );
+                  // Total value span, so each bar's width reflects its bin width
+                  // (uniform here, but this stays correct if that ever changes).
+                  const span = createMemo(() => {
+                    const all = bins();
+                    if (all.length === 0) {
+                      return 1;
+                    }
+                    return Math.max(1e-9, all[all.length - 1].right - all[0].left);
+                  });
+                  const isTemporal = createMemo(() => response().is_temporal);
+                  // Total time span (ms) drives the resolution of temporal axis
+                  // labels. Derived from the edge label dates so it's agnostic to
+                  // the backend's epoch unit (us vs days).
+                  const temporalSpanMs = createMemo(() => {
+                    const all = bins();
+                    if (!isTemporal() || all.length === 0) {
+                      return 0;
+                    }
+                    const start = new Date(all[0].left_label ?? "").getTime();
+                    const end = new Date(all[all.length - 1].right_label ?? "").getTime();
+                    return Number.isNaN(start) || Number.isNaN(end) ? 0 : end - start;
+                  });
+                  // Short label for the axis; full ISO / precise number for the
+                  // hover tooltip where length doesn't matter.
+                  const axisLabel = (bin: HistogramBin, side: "left" | "right") =>
+                    isTemporal()
+                      ? formatTemporalAxisLabel(bin[`${side}_label`], temporalSpanMs())
+                      : formatNumericAxisLabel(bin[side]);
+                  const fullLabel = (bin: HistogramBin, side: "left" | "right") =>
+                    bin[`${side}_label`] ?? formatValue(bin[side]);
+                  return (
+                    <div class="tscope-histogram">
+                      <div class="tscope-histogram-plot">
+                        <For each={bins()}>
+                          {(bin) => {
+                            const count = Number(bin.count ?? 0);
+                            const width = ((bin.right - bin.left) / span()) * 100;
+                            const height = (count / maxCount()) * 100;
+                            return (
+                              <div
+                                class="tscope-histogram-bar"
+                                style={{ width: `${width}%` }}
+                                title={`[${fullLabel(bin, "left")}, ${fullLabel(bin, "right")}]: ${new Intl.NumberFormat().format(count)}`}
+                              >
+                                <div
+                                  class="tscope-histogram-bar-fill"
+                                  style={{ height: `${height}%` }}
+                                />
+                              </div>
+                            );
+                          }}
+                        </For>
+                      </div>
+                      <div class="tscope-histogram-axis">
+                        <span>{axisLabel(bins()[0], "left")}</span>
+                        <span>{axisLabel(bins()[bins().length - 1], "right")}</span>
+                      </div>
+                    </div>
+                  );
+                }}
+              </Show>
+            </div>
+          </Show>
+
           <div class="tscope-panel">
             <div class="tscope-panel-eyebrow">Top values</div>
             <Show when={valueCountsResult()} fallback={<div class="tscope-muted">{profileLoading() ? "Loading frequencies…" : "Press i to load."}</div>}>
@@ -1564,12 +2181,16 @@ function App(props: { model: AnyModel }) {
               <dd>Sort desc / asc (toggle off if already set)</dd>
               <dt>Shift + [ / ]</dt>
               <dd>Multi-sort: add column to existing sort</dd>
-              <dt>d</dt>
-              <dd>Hide active column</dd>
+              <dt>m</dt>
+              <dd>Mask (hide) active column</dd>
               <dt>i</dt>
               <dd>Load stats for active column</dd>
+              <dt>b</dt>
+              <dd>Histogram of active numeric/datetime column (after i)</dd>
               <dt>v</dt>
               <dd>Open row preview</dd>
+              <dt>c</dt>
+              <dd>Add a derived column</dd>
               <dt>f</dt>
               <dd>Open filter for active column</dd>
               <dt>x</dt>
@@ -1583,6 +2204,16 @@ function App(props: { model: AnyModel }) {
               <dt>PgUp / PgDn</dt>
               <dd>Jump by viewport</dd>
             </dl>
+          </div>
+        </div>
+      </Show>
+
+      <Show when={serverStopped()}>
+        <div class="tscope-stopped-overlay">
+          <div class="tscope-stopped-panel">
+            <div class="tscope-stopped-icon">⏻</div>
+            <h2>Server stopped</h2>
+            <p>The tablescope server has shut down. You can close this tab.</p>
           </div>
         </div>
       </Show>

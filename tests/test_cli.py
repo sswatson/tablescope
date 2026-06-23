@@ -6,7 +6,16 @@ import pytest
 
 import narwhals as nw
 
-from tablescope._cli import load_source
+from tablescope._cli import (
+    DATABRICKS_PROFILE_ENV,
+    DATABRICKS_QUERY_ENV,
+    DATABRICKS_TABLE_ENV,
+    SOURCE_ENV,
+    _parse_source,
+    load_databricks_source,
+    load_source,
+    resolve_source,
+)
 
 
 def _column_names(source) -> list[str]:
@@ -62,6 +71,69 @@ def test_load_source_rejects_unknown_extension(tmp_path: Path) -> None:
 def test_load_source_rejects_missing_file(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         load_source(str(tmp_path / "missing.parquet"))
+
+
+def test_parse_source_extracts_databricks_profile() -> None:
+    assert _parse_source("databricks:dev") == "dev"
+    # 'databricks' alone selects the default profile (empty name).
+    assert _parse_source("databricks") == ""
+
+
+def test_parse_source_rejects_unknown_backend() -> None:
+    with pytest.raises(ValueError, match="Unsupported source backend"):
+        _parse_source("snowflake:dev")
+
+
+def test_resolve_source_reads_file_from_env(csv_file: Path) -> None:
+    source = resolve_source({SOURCE_ENV: str(csv_file)})
+
+    assert _column_names(source) == ["a", "b"]
+
+
+def test_resolve_source_dispatches_to_databricks(monkeypatch) -> None:
+    captured = {}
+
+    def fake_loader(*, profile, table, query):
+        captured.update(profile=profile, table=table, query=query)
+        return "spark-frame"
+
+    monkeypatch.setattr("tablescope._cli.load_databricks_source", fake_loader)
+
+    result = resolve_source(
+        {
+            DATABRICKS_PROFILE_ENV: "dev",
+            DATABRICKS_TABLE_ENV: "catalog.schema.table",
+        }
+    )
+
+    assert result == "spark-frame"
+    assert captured == {
+        "profile": "dev",
+        "table": "catalog.schema.table",
+        "query": None,
+    }
+
+
+def test_resolve_source_passes_query_without_profile(monkeypatch) -> None:
+    captured = {}
+
+    def fake_loader(*, profile, table, query):
+        captured.update(profile=profile, table=table, query=query)
+        return "spark-frame"
+
+    monkeypatch.setattr("tablescope._cli.load_databricks_source", fake_loader)
+
+    resolve_source({DATABRICKS_QUERY_ENV: "SELECT 1"})
+
+    # No profile env -> default profile (None), query path, no table.
+    assert captured == {"profile": None, "table": None, "query": "SELECT 1"}
+
+
+def test_load_databricks_source_requires_exactly_one_of_table_query() -> None:
+    with pytest.raises(ValueError, match="exactly one of table"):
+        load_databricks_source(profile="dev")
+    with pytest.raises(ValueError, match="exactly one of table"):
+        load_databricks_source(profile="dev", table="t", query="SELECT 1")
 
 
 def test_bind_socket_counts_upward_when_port_taken() -> None:

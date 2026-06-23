@@ -156,6 +156,16 @@
   border-color: color-mix(in srgb, var(--tscope-accent) 50%, var(--tscope-border));
 }
 
+.tscope-stop-button {
+  background: color-mix(in srgb, #ef4444 16%, var(--tscope-panel));
+  border-color: color-mix(in srgb, #ef4444 36%, var(--tscope-border));
+}
+
+.tscope-stop-button:hover:not(:disabled) {
+  background: color-mix(in srgb, #ef4444 26%, var(--tscope-panel));
+  border-color: color-mix(in srgb, #ef4444 55%, var(--tscope-border-strong));
+}
+
 .tscope-column-chip {
   background: color-mix(in srgb, var(--tscope-accent-soft) 88%, transparent);
   border: 1px solid color-mix(in srgb, var(--tscope-accent) 30%, var(--tscope-border));
@@ -176,13 +186,103 @@
 }
 
 .tscope-columns-popover,
-.tscope-filter-popover {
+.tscope-filter-popover,
+.tscope-addcol-popover {
   background: var(--tscope-bg);
   border: 1px solid var(--tscope-border-strong);
   border-radius: 14px;
   box-shadow: 0 18px 44px rgba(15, 23, 42, 0.18);
   opacity: 1;
   z-index: 6;
+}
+
+.tscope-addcol-popover {
+  padding: 12px;
+  position: absolute;
+  right: 0;
+  top: calc(100% + 10px);
+  width: 340px;
+}
+
+.tscope-addcol-form {
+  display: grid;
+  gap: 10px;
+}
+
+.tscope-addcol-form input,
+.tscope-addcol-form textarea {
+  background: color-mix(in srgb, var(--tscope-panel) 96%, transparent);
+  border: 1px solid var(--tscope-border);
+  border-radius: 10px;
+  color: var(--tscope-text);
+  font: inherit;
+  padding: 9px 10px;
+}
+
+.tscope-addcol-form textarea {
+  font-family: "IBM Plex Mono", "SFMono-Regular", monospace;
+  font-size: 0.8rem;
+  resize: vertical;
+}
+
+.tscope-addcol-expr {
+  position: relative;
+}
+
+.tscope-addcol-expr textarea {
+  box-sizing: border-box;
+  width: 100%;
+}
+
+.tscope-completion-list {
+  background: var(--tscope-bg);
+  border: 1px solid var(--tscope-border-strong);
+  border-radius: 10px;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.18);
+  left: 0;
+  list-style: none;
+  margin: 4px 0 0;
+  max-height: 11rem;
+  overflow-y: auto;
+  padding: 4px;
+  position: absolute;
+  right: 0;
+  top: 100%;
+  z-index: 7;
+}
+
+.tscope-completion-item {
+  border-radius: 7px;
+  color: var(--tscope-text);
+  cursor: pointer;
+  font-family: "IBM Plex Mono", "SFMono-Regular", monospace;
+  font-size: 0.78rem;
+  overflow: hidden;
+  padding: 5px 8px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tscope-completion-item.is-active {
+  background: var(--tscope-accent-soft);
+  color: var(--tscope-accent);
+}
+
+.tscope-addcol-hint {
+  color: var(--tscope-muted);
+  font-size: 0.72rem;
+}
+
+.tscope-addcol-error {
+  background: rgba(220, 38, 38, 0.08);
+  border-radius: 8px;
+  color: var(--tscope-warning);
+  font-size: 0.74rem;
+  max-height: 9rem;
+  overflow-y: auto;
+  padding: 7px 9px;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .tscope-columns-popover {
@@ -581,6 +681,18 @@
   white-space: nowrap;
 }
 
+.tscope-derived-badge {
+  background: var(--tscope-accent-soft);
+  border-radius: 4px;
+  color: var(--tscope-accent);
+  font-family: "IBM Plex Mono", "SFMono-Regular", monospace;
+  font-size: 0.65rem;
+  font-style: italic;
+  margin-left: 6px;
+  padding: 1px 4px;
+  vertical-align: middle;
+}
+
 .tscope-bar-row {
   align-items: center;
   gap: 10px;
@@ -615,6 +727,50 @@
 .tscope-bar-value {
   color: var(--tscope-muted);
   font-family: "IBM Plex Mono", "SFMono-Regular", monospace;
+}
+
+.tscope-histogram {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tscope-histogram-plot {
+  align-items: flex-end;
+  border-bottom: 1px solid var(--tscope-border);
+  display: flex;
+  height: 120px;
+  width: 100%;
+}
+
+.tscope-histogram-bar {
+  align-items: flex-end;
+  box-sizing: border-box;
+  display: flex;
+  height: 100%;
+  /* A hairline gap between adjacent bars without shifting their positions. */
+  padding: 0 1px;
+}
+
+.tscope-histogram-bar-fill {
+  background: linear-gradient(180deg, #0ea5e9, #2563eb);
+  border-radius: 3px 3px 0 0;
+  /* Keep a sliver visible for empty bins so gaps in the data read as zero,
+     not as missing. */
+  min-height: 1px;
+  width: 100%;
+}
+
+.tscope-histogram-bar:hover .tscope-histogram-bar-fill {
+  background: linear-gradient(180deg, #38bdf8, #3b82f6);
+}
+
+.tscope-histogram-axis {
+  color: var(--tscope-muted);
+  display: flex;
+  font-family: "IBM Plex Mono", "SFMono-Regular", monospace;
+  font-size: 0.72rem;
+  justify-content: space-between;
 }
 
 .tscope-field-card {
@@ -680,6 +836,45 @@
   max-width: 520px;
   padding: 18px;
   width: min(520px, 100%);
+}
+
+.tscope-stopped-overlay {
+  align-items: center;
+  backdrop-filter: blur(12px);
+  background: color-mix(in srgb, var(--tscope-bg) 78%, transparent);
+  border-radius: 18px;
+  display: flex;
+  inset: 0;
+  justify-content: center;
+  padding: 18px;
+  position: absolute;
+  z-index: 20;
+}
+
+.tscope-stopped-panel {
+  background: color-mix(in srgb, var(--tscope-panel) 98%, transparent);
+  border: 1px solid var(--tscope-border-strong);
+  border-radius: 18px;
+  max-width: 420px;
+  padding: 28px;
+  text-align: center;
+  width: min(420px, 100%);
+}
+
+.tscope-stopped-icon {
+  color: #ef4444;
+  font-size: 2.4rem;
+  line-height: 1;
+  margin-bottom: 10px;
+}
+
+.tscope-stopped-panel h2 {
+  margin: 0 0 6px;
+}
+
+.tscope-stopped-panel p {
+  color: var(--tscope-muted);
+  margin: 0;
 }
 
 .tscope-shortcut-list {

@@ -7,6 +7,7 @@ from math import floor, isfinite, isnan
 from typing import Any, Literal, cast
 
 import narwhals as nw
+import polars as pl
 
 SortDirection = Literal["asc", "desc"]
 FilterOperator = Literal[
@@ -42,6 +43,11 @@ class FilterSpec:
     value_to: Any | None = None
 
 
+def _is_number(value: Any) -> bool:
+    # bool is an int subclass but never a meaningful bin edge; exclude it.
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 class TableEngine:
     """Narwhals-backed query engine for the tablescope widget."""
 
@@ -61,18 +67,17 @@ class TableEngine:
             raise TypeError(msg)
 
         self._frame: Frame = normalized
+        # The frame as supplied, before any derived columns. Edits and removals
+        # replay the derived-column list against this base, so a derived column
+        # can reference an earlier derived column and still be rebuilt cleanly.
+        self._base_frame: Frame = normalized
+        self._derived: list[tuple[str, str]] = []
         self._page_size = max(1, page_size)
         self._frequency_limit = max(1, frequency_limit)
         self._total_rows_cache: int | None = None
         self._filtered_count_cache: dict[Any, int] = {}
 
-        schema = (
-            normalized.collect_schema()
-            if isinstance(normalized, nw.LazyFrame)
-            else normalized.schema
-        )
-        self._schema = dict(schema.items())
-        self._columns = list(self._schema)
+        self._refresh_schema()
         self._supports_random_access = self._can_paginate_frame(normalized)
 
     @property
@@ -183,6 +188,160 @@ class TableEngine:
             filters=filter_specs,
         )
 
+    @property
+    def derived_columns(self) -> list[dict[str, str]]:
+        """The derived columns, in application order, with their expressions."""
+        return [{"name": name, "expr": expr} for name, expr in self._derived]
+
+    def add_column(self, name: str, expr_string: str) -> dict[str, Any]:
+        """Derive a new column from an evaluated narwhals expression.
+
+        ``expr_string`` is evaluated with ``nw`` in scope, so callers write
+        narwhals expressions such as ``nw.col("foo") + 1``. This is an
+        intentional eval of user-supplied code: tablescope runs locally on the
+        caller's own hardware, so the trust boundary is the same as a notebook
+        cell. ``__builtins__`` is still stripped to block the most obvious
+        footguns (``__import__``, ``open``) without pretending to be a sandbox.
+        """
+        name = name.strip()
+        if not name:
+            raise ValueError("Column name must not be empty.")
+        if name in self._schema:
+            raise ValueError(f"Column {name!r} already exists.")
+
+        self._set_derived([*self._derived, (name, expr_string)])
+        return self._column_payload(name)
+
+    def update_column(self, name: str, expr_string: str) -> dict[str, Any]:
+        """Replace the expression of an existing derived column."""
+        index = self._derived_index(name)
+        next_derived = list(self._derived)
+        next_derived[index] = (name, expr_string)
+        self._set_derived(next_derived)
+        return self._column_payload(name)
+
+    def remove_column(self, name: str) -> dict[str, Any]:
+        """Drop a derived column, rebuilding from the base frame.
+
+        Raises if a later derived column still references this one (the replay
+        fails), leaving the engine on its current good state.
+        """
+        index = self._derived_index(name)
+        next_derived = [item for i, item in enumerate(self._derived) if i != index]
+        try:
+            self._set_derived(next_derived)
+        except ValueError as exc:
+            # The most likely cause is a later derived column referencing this
+            # one; the replay then can't resolve the dropped name.
+            raise ValueError(
+                f"Could not remove {name!r}: another derived column may "
+                f"depend on it."
+            ) from exc
+        return {"removed": name}
+
+    def _derived_index(self, name: str) -> int:
+        for index, (existing, _expr) in enumerate(self._derived):
+            if existing == name:
+                return index
+        raise ValueError(f"Column {name!r} is not a derived column.")
+
+    def _set_derived(self, derived: list[tuple[str, str]]) -> None:
+        """Replay ``derived`` against the base frame, committing only on success.
+
+        Building a candidate frame and resolving its schema before assigning to
+        ``self._frame`` means a bad expression (e.g. a typo'd column reference,
+        which only fails when a lazy schema is resolved) leaves the engine on
+        the previous good frame rather than poisoning every later query.
+        """
+        # Compile expressions first (their own error message), then build and
+        # resolve the candidate frame (a separate message). These stay separate
+        # try blocks because some backends raise ValueError subclasses from the
+        # build phase, so a shared handler can't tell the phases apart by type.
+        compiled: list[tuple[str, Any]] = [
+            (name, self._compile_expr(expr_string)) for name, expr_string in derived
+        ]
+        try:
+            candidate = self._base_frame
+            for name, expr in compiled:
+                candidate = self._with_derived_column(candidate, name, expr)
+            schema = self._frame_schema(candidate)
+        except Exception as exc:
+            raise ValueError(f"Could not apply expression: {exc}") from exc
+
+        self._frame = candidate
+        self._derived = derived
+        self._schema = schema
+        self._columns = list(schema)
+        # Row count is unchanged, but the filtered-count cache is keyed on
+        # filter specs built against the old schema; invalidate it so a filter
+        # that references a changed column can't read a stale count.
+        self._filtered_count_cache.clear()
+
+    def _compile_expr(self, expr_string: str) -> Any:
+        if not expr_string.strip():
+            raise ValueError("Expression must not be empty.")
+        # Wrap in parens so newlines act as implicit line continuations: a user
+        # can split a method chain across lines (e.g. `pl.col("a")\n.cum_sum()`)
+        # and it still parses as a single expression.
+        wrapped = f"({expr_string})"
+        try:
+            evaluated = eval(wrapped, self._expr_namespace())  # noqa: S307
+        except Exception as exc:  # surface eval errors as a clean message
+            raise ValueError(f"Could not evaluate expression: {exc}") from exc
+        # A narwhals/polars expression carries .alias; a bare Python scalar
+        # (e.g. the expression "1") is wrapped in a literal so it broadcasts.
+        return evaluated if hasattr(evaluated, "alias") else nw.lit(evaluated)
+
+    def _expr_namespace(self) -> dict[str, Any]:
+        """Names available to a derived-column expression string.
+
+        ``nw`` is narwhals. ``pl`` aliases to narwhals too, *unless* the source
+        is a real polars frame — then ``pl`` is genuine polars, so the full
+        polars expression API is available. Because narwhals is a deliberate
+        subset of the polars API, aliasing ``pl`` -> ``nw`` on other backends
+        works for the overlapping surface. The bare ``col``/``lit``/``when``
+        shortcuts save users from typing the namespace at all.
+        """
+        namespace_module = pl if self._base_frame.implementation.is_polars() else nw
+        return {
+            "nw": nw,
+            "pl": namespace_module,
+            "col": namespace_module.col,
+            "lit": namespace_module.lit,
+            "when": namespace_module.when,
+            "__builtins__": {},
+        }
+
+    def _with_derived_column(self, frame: Frame, name: str, expr: Any) -> Frame:
+        """Attach a derived column, handling native-polars and narwhals exprs.
+
+        A polars-backed frame may carry a genuine polars expression (from ``pl``
+        in the namespace), which narwhals' ``with_columns`` rejects. For that
+        case we drop to the native polars frame, apply there, and re-wrap.
+        Narwhals expressions take the normal path and work on any backend.
+        """
+        if isinstance(expr, (pl.Expr, pl.Series)):
+            native = frame.to_native()
+            native = native.with_columns(expr.alias(name))
+            rewrapped = nw.from_native(native, eager_only=False)
+            if not isinstance(rewrapped, (nw.DataFrame, nw.LazyFrame)):
+                msg = f"Unexpected frame type after derivation: {type(rewrapped)!r}."
+                raise TypeError(msg)
+            return rewrapped
+        return frame.with_columns(expr.alias(name))
+
+    def _refresh_schema(self) -> None:
+        self._schema = self._frame_schema(self._frame)
+        self._columns = list(self._schema)
+
+    def _frame_schema(self, frame: Frame) -> dict[str, Any]:
+        schema = (
+            frame.collect_schema()
+            if isinstance(frame, nw.LazyFrame)
+            else frame.schema
+        )
+        return dict(schema.items())
+
     def describe_column(
         self,
         column: str,
@@ -257,14 +416,109 @@ class TableEngine:
             "values": self._rows_from_frame(frame),
         }
 
+    def histogram(
+        self,
+        column: str,
+        *,
+        bin_count: int = 20,
+        filters: list[FilterSpec] | None = None,
+    ) -> dict[str, Any]:
+        """Bin a numeric or temporal column's values into ``bin_count`` buckets.
+
+        Uses narwhals' ``Series.hist``, which reports each bin's right edge
+        (``breakpoint``) and ``count``. We pair consecutive edges so each bin
+        carries an explicit ``left``/``right`` span, letting the frontend draw a
+        true vertical histogram (bars positioned along the value axis) rather
+        than ambiguous single-edge bars.
+
+        ``hist`` only accepts numeric data, so temporal columns are cast to
+        their integer physical representation (e.g. microseconds since epoch),
+        binned there, and each edge is cast back to the original dtype for a
+        ``left_label``/``right_label`` the frontend can show. The numeric
+        ``left``/``right`` still drive the bar geometry. Honors the active
+        filters like the other profile queries.
+        """
+        self._require_column(column)
+        dtype = self._schema[column]
+        is_temporal = dtype.is_temporal()
+        if not dtype.is_numeric() and not is_temporal:
+            raise TypeError(
+                f"Column {column!r} is not numeric or temporal and has no histogram."
+            )
+
+        bins = max(1, bin_count)
+        filtered = self._apply_filters(self._frame, filters or [])
+        series = self._materialize(
+            self._as_lazy(filtered).select(nw.col(column))
+        ).get_column(column)
+        # Temporal types aren't supported by hist; bin their physical integer.
+        numeric_series = series.cast(nw.Int64) if is_temporal else series
+        hist = numeric_series.hist(bin_count=bins, include_breakpoint=True)
+        rows = self._rows_from_frame(hist)
+
+        # hist gives only right edges. The bins are uniform under bin_count, so
+        # the first left edge is one bin-width below the first breakpoint; every
+        # later left edge is the previous breakpoint.
+        breakpoints = [row["breakpoint"] for row in rows]
+        bin_specs: list[dict[str, Any]] = []
+        previous_edge: Any = None
+        for row in rows:
+            right = row["breakpoint"]
+            if previous_edge is not None:
+                left = previous_edge
+            elif len(breakpoints) >= 2 and _is_number(right) and _is_number(breakpoints[1]):
+                left = right - (breakpoints[1] - right)
+            else:
+                left = right
+            bin_specs.append({"left": left, "right": right, "count": row["count"]})
+            previous_edge = right
+
+        if is_temporal:
+            self._attach_temporal_edge_labels(bin_specs, dtype)
+
+        return {
+            "column": column,
+            "bin_count": bins,
+            "is_temporal": is_temporal,
+            "bins": bin_specs,
+        }
+
+    def _attach_temporal_edge_labels(
+        self, bin_specs: list[dict[str, Any]], dtype: Any
+    ) -> None:
+        """Cast each numeric bin edge back to ``dtype`` and store ISO labels.
+
+        The numeric ``left``/``right`` are kept for bar geometry; the labels are
+        what the frontend renders along the time axis and in tooltips.
+        """
+        edges = [spec["left"] for spec in bin_specs] + [bin_specs[-1]["right"]]
+        # Round to int (hist breakpoints are floats) before reinterpreting the
+        # physical value as a timestamp.
+        edge_ints = [int(round(edge)) if _is_number(edge) else None for edge in edges]
+        as_temporal = (
+            nw.from_native(pl.Series("edge", edge_ints, dtype=pl.Int64), series_only=True)
+            .cast(dtype)
+            .to_list()
+        )
+        labels = [self._jsonify_scalar(value) for value in as_temporal]
+        for index, spec in enumerate(bin_specs):
+            spec["left_label"] = labels[index]
+            spec["right_label"] = labels[index + 1]
+
     def _column_payload(self, name: str) -> dict[str, Any]:
         dtype = self._schema[name]
+        derived_expr = next(
+            (expr for derived_name, expr in self._derived if derived_name == name),
+            None,
+        )
         return {
             "name": name,
             "dtype": str(dtype),
             "is_numeric": dtype.is_numeric(),
             "is_temporal": dtype.is_temporal(),
             "is_nested": dtype.is_nested(),
+            "is_derived": derived_expr is not None,
+            "expr": derived_expr,
         }
 
     def _require_column(self, column: str) -> None:
@@ -432,6 +686,16 @@ class TableEngine:
                     return native.limit(limit, offset)
                 except TypeError:
                     pass
+
+        # Spark (incl. Spark Connect / databricks-connect) has no offset on
+        # limit, but exposes a separate `offset(n)` operator that composes:
+        # df.offset(o).limit(n). offset() is a no-op at 0, so this also covers
+        # backends where only `limit` takes a bare count.
+        if hasattr(native, "offset") and hasattr(native, "limit"):
+            try:
+                return native.offset(offset).limit(limit)
+            except TypeError:
+                pass
 
         # `native` already carries the applied filters and sort; falling back
         # to self._frame here would silently discard them.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
@@ -73,6 +74,39 @@ class TableScopeWidget(AnyWidget):
                     limit=int(payload.get("limit", 25)),
                     filters=self._parse_filters(payload.get("filters", [])),
                 )
+            elif message_type == "histogram":
+                result = self._engine.histogram(
+                    str(payload["column"]),
+                    bin_count=int(payload.get("bin_count", 20)),
+                    filters=self._parse_filters(payload.get("filters", [])),
+                )
+            elif message_type == "add_column":
+                column = self._engine.add_column(
+                    str(payload["name"]),
+                    str(payload["expr"]),
+                )
+                self._sync_schema()
+                result = {"column": column}
+            elif message_type == "update_column":
+                column = self._engine.update_column(
+                    str(payload["name"]),
+                    str(payload["expr"]),
+                )
+                self._sync_schema()
+                result = {"column": column}
+            elif message_type == "remove_column":
+                removed = self._engine.remove_column(str(payload["name"]))
+                self._sync_schema()
+                result = removed
+            elif message_type == "stop_server":
+                # Acknowledge first, then stop. The shutdown is deferred on a
+                # short timer so this response frame flushes to the browser
+                # before uvicorn tears down the websocket; otherwise the page
+                # can't reliably show its "server stopped" state.
+                from tablescope._server_control import request_shutdown
+
+                threading.Timer(0.25, request_shutdown).start()
+                result = {"stopped": True}
             else:
                 raise ValueError(f"Unknown message type {message_type!r}.")
 
@@ -93,6 +127,13 @@ class TableScopeWidget(AnyWidget):
                     "error": str(exc),
                 }
             )
+
+    def _sync_schema(self) -> None:
+        # The derived-column set changed, so the schema did too. Refresh the
+        # synced initial_payload (and row count) so a notebook re-render or a
+        # fresh frontend sees the current columns.
+        self.initial_payload = self._engine.initial_payload()
+        self.total_rows = self._engine.total_rows
 
     def _parse_sort(self, raw_sort: list[dict[str, Any]]) -> list[SortSpec]:
         result: list[SortSpec] = []

@@ -1,6 +1,6 @@
 [project]
 name = "tablescope"
-version = "0.2.1"
+version = "0.2.2"
 description = "A lazy table viewer with narwhals-backed query pushdown, for Marimo or Juptyer"
 readme = "README.md"
 license = "MIT"
@@ -24,6 +24,11 @@ dependencies = [
     "polars>=1.39.0",
     "traitlets>=5.14.3",
     "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+databricks = [
+    "databricks-connect>=14.0",
 ]
 
 [project.scripts]

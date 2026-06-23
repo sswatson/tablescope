@@ -19,6 +19,10 @@ This is a first pass focused on:
 - arbitrary fraction jumps through the dataset
 - per-column profile stats
 - value counts for enum-like columns
+- on-demand histograms for numeric and datetime columns
+- derived columns from polars/narwhals expressions (e.g. `col("a") + 1`); on a
+  polars source the full polars API is available, other backends get the
+  narwhals subset
 - keyboard navigation in the grid
 
 ## Usage
@@ -55,6 +59,29 @@ tablescope data.parquet --no-open
 ```
 
 Other flags: `--port`, `--host`, `--page-size`.
+
+To stop the server, press Ctrl+C at the terminal, or click **⏻ Stop server**
+in the page's top bar — the page then shows a "Server stopped" message.
+
+### Databricks
+
+With the `databricks` extra installed (`pip install tablescope[databricks]`),
+point tablescope straight at a Unity Catalog table or a SQL query:
+
+```bash
+tablescope --source databricks:dev --table catalog.schema.table
+tablescope --source databricks:dev --query "SELECT * FROM catalog.schema.t WHERE region = 'us'"
+```
+
+`--source` takes a `<backend>:<profile>` pair; only `databricks` is supported,
+and the profile is a Databricks CLI profile (`databricks auth login -p dev`).
+Use `--source databricks` alone for the default profile.
+
+The table or query is opened with [databricks-connect][dbc] as a lazy Spark
+DataFrame, so tablescope's filters, sorts, and paging push down to Spark — the
+table is never fully materialized. Refine the view further from the UI.
+
+[dbc]: https://docs.databricks.com/dev-tools/databricks-connect.html
 
 ## Release
 
