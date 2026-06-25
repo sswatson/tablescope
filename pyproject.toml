@@ -1,6 +1,6 @@
 [project]
 name = "tablescope"
-version = "0.2.2"
+version = "0.2.3"
 description = "A lazy table viewer with narwhals-backed query pushdown, for Marimo or Juptyer"
 readme = "README.md"
 license = "MIT"
