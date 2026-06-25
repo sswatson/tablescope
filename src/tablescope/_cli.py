@@ -31,6 +31,7 @@ STDIN_FORMAT_SUFFIXES = {
 # DATABRICKS_* trio instead. The notebook picks whichever is present.
 SOURCE_ENV = "TABLESCOPE_SOURCE"
 PAGE_SIZE_ENV = "TABLESCOPE_PAGE_SIZE"
+MAX_CELL_BYTES_ENV = "TABLESCOPE_MAX_CELL_BYTES"
 DATABRICKS_PROFILE_ENV = "TABLESCOPE_DATABRICKS_PROFILE"
 DATABRICKS_TABLE_ENV = "TABLESCOPE_DATABRICKS_TABLE"
 DATABRICKS_QUERY_ENV = "TABLESCOPE_DATABRICKS_QUERY"
@@ -55,7 +56,8 @@ def _():
 
     source = resolve_source(os.environ)
     page_size = int(os.environ.get("{page_size_env}", "100"))
-    tablescope.view(source, page_size=page_size)
+    max_cell_bytes = int(os.environ.get("{max_cell_bytes_env}", "8192"))
+    tablescope.view(source, page_size=page_size, max_cell_bytes=max_cell_bytes)
     return
 
 
@@ -313,6 +315,17 @@ def main() -> None:
         help="Rows fetched per page (default: 100).",
     )
     parser.add_argument(
+        "--max-cell-bytes",
+        type=int,
+        default=8192,
+        help=(
+            "Truncate any cell whose serialized value exceeds this many bytes "
+            "(default: 8192). Keeps pages with large blobs/arrays from "
+            "overwhelming the browser; the full value is fetched on demand "
+            "from the row preview. Use 0 to disable truncation."
+        ),
+    )
+    parser.add_argument(
         "--no-open",
         action="store_true",
         help="Do not open a browser automatically (use over SSH).",
@@ -390,11 +403,15 @@ def main() -> None:
 
     notebook_path = notebook_dir / "app.py"
     notebook_path.write_text(
-        NOTEBOOK_TEMPLATE.format(page_size_env=PAGE_SIZE_ENV)
+        NOTEBOOK_TEMPLATE.format(
+            page_size_env=PAGE_SIZE_ENV,
+            max_cell_bytes_env=MAX_CELL_BYTES_ENV,
+        )
     )
 
     os.environ.update(source_env)
     os.environ[PAGE_SIZE_ENV] = str(args.page_size)
+    os.environ[MAX_CELL_BYTES_ENV] = str(args.max_cell_bytes)
 
     host = args.host
     sock = _bind_socket(host, args.port)

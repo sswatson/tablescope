@@ -49,6 +49,50 @@ type RowPayload = {
   [key: string]: unknown;
 };
 
+// Stand-in the backend sends for a cell too large to ship in full (see
+// engine.py _truncation_marker). The full value is fetched on demand.
+type TruncatedCell = {
+  __tablescope_truncated__: true;
+  kind: "bytes" | "str" | "list" | "dict" | "value";
+  size: number;
+  preview: string | null;
+};
+
+function isTruncatedCell(value: unknown): value is TruncatedCell {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<string, unknown>).__tablescope_truncated__ === true
+  );
+}
+
+// Compact label for a truncated cell: conveys the magnitude and kind so the
+// table stays readable without rendering the (absent) payload.
+function formatTruncated(cell: TruncatedCell): string {
+  switch (cell.kind) {
+    case "bytes":
+      return `‹${formatByteSize(cell.size)} binary, truncated›`;
+    case "str":
+      return `‹${formatByteSize(cell.size)} text, truncated›`;
+    case "list":
+      return `‹${new Intl.NumberFormat().format(cell.size)} items, truncated›`;
+    case "dict":
+      return `‹${new Intl.NumberFormat().format(cell.size)} keys, truncated›`;
+    default:
+      return "‹truncated›";
+  }
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 type FetchRowsResponse = {
   offset: number;
   limit: number;
@@ -139,6 +183,9 @@ function formatValue(value: unknown, dtype?: string) {
   if (value === null || value === undefined) {
     return "null";
   }
+  if (isTruncatedCell(value)) {
+    return formatTruncated(value);
+  }
   if (typeof value === "number") {
     if (Number.isInteger(value)) {
       const text = new Intl.NumberFormat().format(value);
@@ -207,6 +254,9 @@ function formatNumericAxisLabel(value: number): string {
 function formatPreviewValue(value: unknown) {
   if (value === null || value === undefined) {
     return "null";
+  }
+  if (isTruncatedCell(value)) {
+    return formatTruncated(value);
   }
   if (typeof value === "string") {
     return value;
@@ -506,23 +556,136 @@ function App(props: { model: AnyModel }) {
   const filterKey = createMemo(() => JSON.stringify(filterPayload()));
   const loadedRowCount = createMemo(() => rowsByIndex().size);
 
+  const ROW_HEIGHT = 36;
+  // Two scroll modes. Up to this many rows the native virtualizer scrolls 1:1
+  // over the whole table — a row→pixel spacer that the browser can render and
+  // that the scrollbar can drive smoothly. Past it, a 1:1 spacer would exceed
+  // the browser's ~33.5M-px element-height clamp and the scrollbar would have
+  // to load a new page on every continuous scroll event (janky, and brutal at
+  // hundreds of millions of rows). So we switch to "windowed" mode: render only
+  // the current page and navigate big distances with a jump slider that fetches
+  // a single page on release. See windowOffset / the jump slider below.
+  const WINDOW_MODE_THRESHOLD = 100_000;
+  const windowedMode = createMemo(() => totalRows() > WINDOW_MODE_THRESHOLD);
+
+  // Windowed mode renders a contiguous window of `windowSize` rows starting at
+  // windowOffset; the virtualizer's count is just that window, so there is no
+  // giant spacer. Normal mode ignores these (count = totalRows).
+  const windowSize = () => Math.min(pageSize, totalRows());
+  const [windowOffset, setWindowOffset] = createSignal(0);
+  // Live row number shown while dragging the jump slider, before release. Null
+  // when not dragging, so the slider reads windowOffset instead.
+  const [sliderDraft, setSliderDraft] = createSignal<number | null>(null);
+
+  const virtualizerCount = createMemo(() =>
+    windowedMode() ? windowSize() : totalRows(),
+  );
+
+  // Map a virtualizer slot to the absolute row index it represents. Normal
+  // mode: identity. Windowed mode: offset into the current window.
+  const slotToIndex = (slot: number): number =>
+    windowedMode() ? windowOffset() + slot : slot;
+
   const rowVirtualizer = createVirtualizer({
     get count() {
-      return totalRows();
+      return virtualizerCount();
     },
     getScrollElement: () => scrollRef,
-    estimateSize: () => 36,
+    estimateSize: () => ROW_HEIGHT,
     overscan: 18,
   });
 
+  // Scroll the viewport to an absolute row index. Normal mode scrolls the
+  // virtualizer directly. Windowed mode re-anchors the window when the target
+  // row falls outside it, then scrolls within the window.
+  const scrollToRow = (
+    index: number,
+    options: { align: "start" | "auto" } = { align: "auto" },
+  ) => {
+    if (windowedMode()) {
+      // The window is a single page; if the target left it, move to the page
+      // that contains it. Then scroll within the (page-aligned) window.
+      let offset = windowOffset();
+      if (index < offset || index >= offset + windowSize()) {
+        moveWindow(index);
+        offset = Math.floor(index / pageSize) * pageSize;
+      }
+      rowVirtualizer.scrollToIndex(index - offset, options);
+      return;
+    }
+    rowVirtualizer.scrollToIndex(index, options);
+  };
+
+  // Move the rendered window to a new absolute start offset and load its page.
+  // The window is snapped to a page boundary so it coincides exactly with one
+  // fetched page — every rendered row is then covered by a single loadPage.
+  const moveWindow = (offset: number) => {
+    const clamped = Math.max(0, Math.min(Math.max(0, totalRows() - 1), offset));
+    const pageStart = Math.floor(clamped / pageSize) * pageSize;
+    setWindowOffset(pageStart);
+    void loadPage(pageStart);
+  };
+
   const activeRow = createMemo(() => rowsByIndex().get(activeRowIndex()));
-  const previewFields = createMemo(() =>
-    visibleColumns().map((column) => ({
-      name: column.name,
-      dtype: column.dtype,
-      value: activeRow()?.[column.name],
-    })),
+
+  // Whether the current window's page is still being fetched. Used by the jump
+  // bar to show a loading hint, since a deep jump in a huge backend table (a
+  // large OFFSET in Spark) can take many seconds to return.
+  const windowLoading = createMemo(() =>
+    loadingPages().has(Math.floor(windowOffset() / pageSize) * pageSize),
   );
+
+  // Full values fetched on demand for cells that were truncated in the page
+  // payload, keyed by "<absolute row index>:<column>". Populated by
+  // loadFullCell; read by previewFields so the preview shows the real value.
+  const [fullCells, setFullCells] = createSignal<Map<string, unknown>>(new Map());
+  const [loadingCells, setLoadingCells] = createSignal<Set<string>>(new Set());
+  const cellKey = (rowIndex: number, column: string) => `${rowIndex}:${column}`;
+
+  const loadFullCell = async (rowIndex: number, column: string) => {
+    const key = cellKey(rowIndex, column);
+    if (fullCells().has(key) || loadingCells().has(key)) {
+      return;
+    }
+    setLoadingCells((current) => new Set(current).add(key));
+    try {
+      const response = await rpc.call<{ value: unknown }>("fetch_cell", {
+        offset: rowIndex,
+        column,
+        sort: sortPayload(),
+        filters: filterPayload(),
+      });
+      setFullCells((current) => new Map(current).set(key, response.value));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setLoadingCells((current) => {
+        const next = new Set(current);
+        next.delete(key);
+        return next;
+      });
+    }
+  };
+
+  const previewFields = createMemo(() => {
+    const rowIndex = activeRowIndex();
+    const cells = fullCells();
+    const loading = loadingCells();
+    return visibleColumns().map((column) => {
+      const key = cellKey(rowIndex, column.name);
+      const rawValue = activeRow()?.[column.name];
+      const truncated = isTruncatedCell(rawValue);
+      const loaded = cells.has(key);
+      return {
+        name: column.name,
+        dtype: column.dtype,
+        value: loaded ? cells.get(key) : rawValue,
+        truncated: truncated && !loaded,
+        truncatedCell: truncated ? (rawValue as TruncatedCell) : null,
+        loading: loading.has(key),
+      };
+    });
+  });
 
   const resetCache = (response: FetchRowsResponse) => {
     const nextRows = new Map<number, RowPayload>();
@@ -602,7 +765,8 @@ function App(props: { model: AnyModel }) {
     setLoadedPages(new Set());
     setLoadingPages(new Set());
     setActiveRowIndex(0);
-    rowVirtualizer.scrollToIndex(0, { align: "start" });
+    setWindowOffset(0);
+    scrollToRow(0, { align: "start" });
     await loadPage(0, true);
     restoreShellFocus();
   };
@@ -786,7 +950,8 @@ function App(props: { model: AnyModel }) {
     setLoadedPages(new Set());
     setLoadingPages(new Set());
     setActiveRowIndex(0);
-    rowVirtualizer.scrollToIndex(0, { align: "start" });
+    setWindowOffset(0);
+    scrollToRow(0, { align: "start" });
     await loadPage(0, true, nextFilters);
     restoreShellFocus();
   };
@@ -1001,8 +1166,11 @@ function App(props: { model: AnyModel }) {
 
   const ensureRangeLoaded = () => {
     const pages = new Set<number>();
-    for (const item of rowVirtualizer.getVirtualItems()) {
-      pages.add(Math.floor(item.index / pageSize) * pageSize);
+    // Use the absolute indices actually being rendered: in scaled mode the
+    // virtualizer's slot indices are not row indices, so derive from
+    // visibleRows() which already maps slots to contiguous absolute rows.
+    for (const entry of visibleRows()) {
+      pages.add(Math.floor(entry.index / pageSize) * pageSize);
     }
     for (const pageOffset of pages) {
       void loadPage(pageOffset);
@@ -1251,12 +1419,17 @@ function App(props: { model: AnyModel }) {
   };
 
   const visibleRows = createMemo(() =>
-    rowVirtualizer.getVirtualItems().map((virtualRow) => ({
-      index: virtualRow.index,
-      start: virtualRow.start,
-      size: virtualRow.size,
-      row: rowsByIndex().get(virtualRow.index),
-    })),
+    rowVirtualizer.getVirtualItems().map((virtualRow) => {
+      // Normal mode: slot index IS the absolute row index. Windowed mode: the
+      // slot is an offset into the current window.
+      const index = slotToIndex(virtualRow.index);
+      return {
+        index,
+        start: virtualRow.start,
+        size: virtualRow.size,
+        row: rowsByIndex().get(index),
+      };
+    }),
   );
 
   const handleShortcut = (event: KeyboardEvent) => {
@@ -1277,7 +1450,7 @@ function App(props: { model: AnyModel }) {
     const moveTo = (nextIndex: number) => {
       const clamped = Math.max(0, Math.min(totalRows() - 1, nextIndex));
       setActiveRowIndex(clamped);
-      rowVirtualizer.scrollToIndex(clamped, { align: "auto" });
+      scrollToRow(clamped);
     };
 
     if (event.key === "ArrowDown" || event.key === "j") {
@@ -1667,7 +1840,7 @@ function App(props: { model: AnyModel }) {
             on:mousedown={(event: MouseEvent) => event.stopPropagation()}
             onClick={() => void stopServer()}
           >
-            ⏻ Stop server
+            ⏻
           </button>
         </div>
       </div>
@@ -1868,6 +2041,36 @@ function App(props: { model: AnyModel }) {
                 }}
               </For>
             </div>
+
+            <Show when={windowedMode()}>
+              <div class="tscope-jump" role="presentation">
+                <span class="tscope-jump-label">
+                  Rows {new Intl.NumberFormat().format((sliderDraft() ?? windowOffset()) + 1)}
+                  {"–"}
+                  {new Intl.NumberFormat().format(
+                    Math.min(totalRows(), (sliderDraft() ?? windowOffset()) + windowSize()),
+                  )}
+                  <Show when={windowLoading()}>
+                    <span class="tscope-jump-loading"> · loading…</span>
+                  </Show>
+                </span>
+                <input
+                  class="tscope-jump-slider"
+                  type="range"
+                  min={0}
+                  max={Math.max(0, totalRows() - windowSize())}
+                  step={1}
+                  value={sliderDraft() ?? windowOffset()}
+                  aria-label="Jump to row position"
+                  title="Drag to jump; the page loads when you release"
+                  onInput={(event) => setSliderDraft(event.currentTarget.valueAsNumber)}
+                  onChange={(event) => {
+                    moveWindow(event.currentTarget.valueAsNumber);
+                    setSliderDraft(null);
+                  }}
+                />
+              </div>
+            </Show>
 
             <div class="tscope-table-body-shell" role="presentation">
               <div class="tscope-table-body" ref={scrollRef} role="rowgroup">
@@ -2144,7 +2347,30 @@ function App(props: { model: AnyModel }) {
                         <strong>{field.name}</strong>
                         <span>{field.dtype}</span>
                       </div>
-                      <div class="tscope-field-value">{formatPreviewValue(field.value)}</div>
+                      <Show
+                        when={field.truncated}
+                        fallback={
+                          <div class="tscope-field-value">
+                            {formatPreviewValue(field.value)}
+                          </div>
+                        }
+                      >
+                        <div class="tscope-field-truncated">
+                          <span class="tscope-muted">
+                            {formatTruncated(field.truncatedCell!)}
+                          </span>
+                          <button
+                            type="button"
+                            class="tscope-button"
+                            disabled={field.loading}
+                            onClick={() =>
+                              loadFullCell(activeRowIndex(), field.name)
+                            }
+                          >
+                            {field.loading ? "Loading…" : "Load full value"}
+                          </button>
+                        </div>
+                      </Show>
                     </div>
                   )}
                 </For>

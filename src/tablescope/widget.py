@@ -8,7 +8,12 @@ from anywidget import AnyWidget
 from traitlets import Bool, Dict, Int, Unicode
 
 from tablescope._frontend import CSS, JS
-from tablescope.engine import FilterSpec, SortSpec, TableEngine
+from tablescope.engine import (
+    DEFAULT_MAX_CELL_BYTES,
+    FilterSpec,
+    SortSpec,
+    TableEngine,
+)
 
 
 class TableScopeWidget(AnyWidget):
@@ -27,12 +32,14 @@ class TableScopeWidget(AnyWidget):
         *,
         page_size: int = 100,
         frequency_limit: int = 25,
+        max_cell_bytes: int = DEFAULT_MAX_CELL_BYTES,
     ) -> None:
         super().__init__()
         self._engine = TableEngine(
             source,
             page_size=page_size,
             frequency_limit=frequency_limit,
+            max_cell_bytes=max_cell_bytes,
         )
         self.page_size = self._engine.page_size
         self.total_rows = self._engine.total_rows
@@ -53,6 +60,13 @@ class TableScopeWidget(AnyWidget):
                 result = self._engine.fetch_rows(
                     offset=int(payload.get("offset", 0)),
                     limit=int(payload.get("limit", self.page_size)),
+                    sort=self._parse_sort(payload.get("sort", [])),
+                    filters=self._parse_filters(payload.get("filters", [])),
+                )
+            elif message_type == "fetch_cell":
+                result = self._engine.fetch_cell(
+                    offset=int(payload.get("offset", 0)),
+                    column=str(payload["column"]),
                     sort=self._parse_sort(payload.get("sort", [])),
                     filters=self._parse_filters(payload.get("filters", [])),
                 )
@@ -168,11 +182,13 @@ def widget(
     *,
     page_size: int = 100,
     frequency_limit: int = 25,
+    max_cell_bytes: int = DEFAULT_MAX_CELL_BYTES,
 ) -> TableScopeWidget:
     return TableScopeWidget(
         source,
         page_size=page_size,
         frequency_limit=frequency_limit,
+        max_cell_bytes=max_cell_bytes,
     )
 
 
@@ -181,6 +197,7 @@ def view(
     *,
     page_size: int = 100,
     frequency_limit: int = 25,
+    max_cell_bytes: int = DEFAULT_MAX_CELL_BYTES,
 ):
     # Imported lazily so widget() stays usable in environments (e.g. plain
     # Jupyter) where marimo is not installed.
@@ -191,5 +208,6 @@ def view(
             source,
             page_size=page_size,
             frequency_limit=frequency_limit,
+            max_cell_bytes=max_cell_bytes,
         )
     )

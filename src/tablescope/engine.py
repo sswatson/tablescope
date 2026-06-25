@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -23,6 +24,17 @@ FilterOperator = Literal[
     "between",
 ]
 Frame = nw.DataFrame[Any] | nw.LazyFrame[Any]
+
+# Per-cell serialization budget, in bytes of the JSON-ready value. A single
+# cell can hold a large blob/array (e.g. a covariance matrix), and a page of
+# such cells will OOM the browser before it renders. Values larger than this
+# are replaced with a truncation marker (see _jsonify_scalar); the full value
+# is still reachable on demand via fetch_cell.
+DEFAULT_MAX_CELL_BYTES = 8192
+
+# Marker key identifying a truncated-cell sentinel. The frontend recognizes
+# this and renders a compact placeholder instead of stringifying the payload.
+TRUNCATED_KEY = "__tablescope_truncated__"
 
 
 @dataclass(frozen=True)
@@ -57,6 +69,7 @@ class TableEngine:
         *,
         page_size: int = 100,
         frequency_limit: int = 25,
+        max_cell_bytes: int = DEFAULT_MAX_CELL_BYTES,
     ) -> None:
         normalized = nw.from_native(source, eager_only=False)
         if not isinstance(normalized, (nw.DataFrame, nw.LazyFrame)):
@@ -74,6 +87,8 @@ class TableEngine:
         self._derived: list[tuple[str, str]] = []
         self._page_size = max(1, page_size)
         self._frequency_limit = max(1, frequency_limit)
+        # 0 (or negative) disables truncation entirely.
+        self._max_cell_bytes = max_cell_bytes if max_cell_bytes > 0 else None
         self._total_rows_cache: int | None = None
         self._filtered_count_cache: dict[Any, int] = {}
 
@@ -132,7 +147,7 @@ class TableEngine:
 
         transformed = self._apply_sort(filtered, sort_specs)
         page = self._page_frame(transformed, offset=bounded_offset, limit=bounded_limit)
-        rows = self._rows_from_frame(self._materialize(page))
+        rows = self._rows_from_frame(self._materialize(page), truncate=True)
 
         for index, row in enumerate(rows):
             row["__tablescope_row_number__"] = bounded_offset + index
@@ -156,6 +171,35 @@ class TableEngine:
             ],
             "rows": rows,
         }
+
+    def fetch_cell(
+        self,
+        *,
+        offset: int,
+        column: str,
+        sort: list[SortSpec] | None = None,
+        filters: list[FilterSpec] | None = None,
+    ) -> dict[str, Any]:
+        """Return one cell's full, untruncated value.
+
+        Backs the frontend's "load full value" affordance for a cell that was
+        truncated in the page payload. The sort/filter context must match the
+        page the user is viewing so `offset` addresses the same row.
+        """
+        if column not in self._columns:
+            raise KeyError(f"Unknown column {column!r}.")
+
+        filter_specs = filters or []
+        filtered = self._apply_filters(self._frame, filter_specs)
+        total_rows = self._filtered_total_rows(filtered, filter_specs)
+        bounded_offset = max(0, min(offset, max(0, total_rows - 1)))
+
+        transformed = self._apply_sort(filtered, sort or [])
+        page = self._page_frame(transformed, offset=bounded_offset, limit=1)
+        materialized = self._materialize(page).select(column)
+        rows = self._rows_from_frame(materialized)  # untruncated
+        value = rows[0][column] if rows else None
+        return {"offset": bounded_offset, "column": column, "value": value}
 
     def jump_to_fraction(
         self,
@@ -431,12 +475,16 @@ class TableEngine:
         true vertical histogram (bars positioned along the value axis) rather
         than ambiguous single-edge bars.
 
-        ``hist`` only accepts numeric data, so temporal columns are cast to
-        their integer physical representation (e.g. microseconds since epoch),
-        binned there, and each edge is cast back to the original dtype for a
-        ``left_label``/``right_label`` the frontend can show. The numeric
-        ``left``/``right`` still drive the bar geometry. Honors the active
-        filters like the other profile queries.
+        Binning is pushed down to the backend, never materialized locally: a
+        full column on a cloud table can be billions of rows. We fetch only the
+        column's min/max (one row), compute fixed-width bin edges from that, and
+        push a ``group_by`` on the floored bin index so the backend returns just
+        ``bin_count`` counts. Temporal columns are binned on their epoch-
+        millisecond value via ``dt.timestamp("ms")`` *inside the lazy frame*
+        (so the backend, e.g. Spark, performs it; neither a local Arrow cast
+        nor a backend ``CAST(date AS bigint)`` is portable), and each edge is
+        mapped back to the dtype for a ``left_label``/``right_label``. Honors
+        the active filters like the other profile queries.
         """
         self._require_column(column)
         dtype = self._schema[column]
@@ -448,33 +496,99 @@ class TableEngine:
 
         bins = max(1, bin_count)
         filtered = self._apply_filters(self._frame, filters or [])
-        series = self._materialize(
-            self._as_lazy(filtered).select(nw.col(column))
-        ).get_column(column)
-        # Temporal types aren't supported by hist; bin their physical integer.
-        numeric_series = series.cast(nw.Int64) if is_temporal else series
-        hist = numeric_series.hist(bin_count=bins, include_breakpoint=True)
-        rows = self._rows_from_frame(hist)
+        lazy = self._as_lazy(filtered)
 
-        # hist gives only right edges. The bins are uniform under bin_count, so
-        # the first left edge is one bin-width below the first breakpoint; every
-        # later left edge is the previous breakpoint.
-        breakpoints = [row["breakpoint"] for row in rows]
-        bin_specs: list[dict[str, Any]] = []
-        previous_edge: Any = None
-        for row in rows:
-            right = row["breakpoint"]
-            if previous_edge is not None:
-                left = previous_edge
-            elif len(breakpoints) >= 2 and _is_number(right) and _is_number(breakpoints[1]):
-                left = right - (breakpoints[1] - right)
-            else:
-                left = right
-            bin_specs.append({"left": left, "right": right, "count": row["count"]})
-            previous_edge = right
+        # Numeric value to bin on. For temporal columns we bin on the offset
+        # from the minimum, as an integer: (col - lit(min)).cast(Int64). The
+        # subtraction yields a Duration whose integer cast is portable across
+        # backends (Spark rejects a direct CAST(date AS bigint), and a local
+        # Arrow date32->int64 cast is also unsupported). min()/max() and the
+        # offset's max work on every backend; we read them in one aggregation
+        # so the binning units come straight from the backend, never guessed.
+        if is_temporal:
+            # Fetch the native min/max first; the offset expression references
+            # the min as a literal, and both anchor the edge labels. min()/max()
+            # over a date column are portable. Read raw (not jsonified) values
+            # so they stay as date/datetime objects for the literal and label
+            # arithmetic — _rows_from_frame would stringify them.
+            native = self._materialize(
+                lazy.select(
+                    nw.col(column).min().alias("min"),
+                    nw.col(column).max().alias("max"),
+                )
+            ).rows(named=True)[0]
+            low_native = native["min"]
+            high_native = native["max"]
+            value_expr = (nw.col(column) - nw.lit(low_native)).cast(nw.Int64)
+        else:
+            low_native = None
+            high_native = None
+            value_expr = nw.col(column)
+
+        bounds = self._rows_from_frame(
+            self._materialize(
+                lazy.select(
+                    value_expr.min().alias("min"),
+                    value_expr.max().alias("max"),
+                    value_expr.count().alias("non_null"),
+                )
+            )
+        )[0]
+        # Bin geometry runs on the numeric value_expr: 0..offset for temporal
+        # (it starts at the min), the raw min..max otherwise.
+        low: Any = 0 if is_temporal else bounds["min"]
+        high: Any = bounds["max"]
+        non_null = bounds["non_null"]
+
+        # Degenerate cases: nothing to bin, or a single value (zero span). One
+        # bin covering [low, high] keeps the frontend's geometry well-defined.
+        if not non_null or low is None or high is None or float(high) <= float(low):
+            edge = float(low) if low is not None else 0.0
+            bin_specs = [
+                {"left": edge, "right": edge + 1.0, "count": int(non_null or 0)}
+            ]
+            if is_temporal:
+                self._attach_temporal_edge_labels(bin_specs, low_native, high_native)
+            return {
+                "column": column,
+                "bin_count": 1,
+                "is_temporal": is_temporal,
+                "bins": bin_specs,
+            }
+
+        span = float(high) - float(low)
+        width = span / bins
+        # Bin index = floor((value - low) / width), clamped so the max value
+        # (which would land at index == bins) folds into the last bin. The whole
+        # group_by is pushed to the backend, which returns only `bins` rows.
+        bin_index = (
+            ((value_expr.cast(nw.Float64) - float(low)) / width)
+            .floor()
+            .cast(nw.Int64)
+            .clip(0, bins - 1)
+            .alias("bin")
+        )
+        counts_frame = self._materialize(
+            lazy.filter(~nw.col(column).is_null())
+            .select(bin_index)
+            .group_by("bin")
+            .agg(nw.len().alias("count"))
+        )
+        counts = {
+            int(row["bin"]): int(row["count"])
+            for row in self._rows_from_frame(counts_frame)
+        }
+
+        bin_specs = []
+        for index in range(bins):
+            left = float(low) + index * width
+            right = float(low) + (index + 1) * width
+            bin_specs.append(
+                {"left": left, "right": right, "count": counts.get(index, 0)}
+            )
 
         if is_temporal:
-            self._attach_temporal_edge_labels(bin_specs, dtype)
+            self._attach_temporal_edge_labels(bin_specs, low_native, high_native)
 
         return {
             "column": column,
@@ -484,23 +598,30 @@ class TableEngine:
         }
 
     def _attach_temporal_edge_labels(
-        self, bin_specs: list[dict[str, Any]], dtype: Any
+        self, bin_specs: list[dict[str, Any]], low_native: Any, high_native: Any
     ) -> None:
-        """Cast each numeric bin edge back to ``dtype`` and store ISO labels.
+        """Map each numeric bin edge back to a temporal value for ISO labels.
 
-        The numeric ``left``/``right`` are kept for bar geometry; the labels are
-        what the frontend renders along the time axis and in tooltips.
+        Edges are integer offsets from the minimum (``low``..``high`` over the
+        offset axis); the numeric ``left``/``right`` stay for bar geometry. We
+        translate each edge to a native temporal value by linear interpolation
+        between ``low_native`` and ``high_native`` — fraction of the offset span
+        — which is independent of the backend's duration unit (days vs. micros).
         """
+        if low_native is None or high_native is None:
+            return
         edges = [spec["left"] for spec in bin_specs] + [bin_specs[-1]["right"]]
-        # Round to int (hist breakpoints are floats) before reinterpreting the
-        # physical value as a timestamp.
-        edge_ints = [int(round(edge)) if _is_number(edge) else None for edge in edges]
-        as_temporal = (
-            nw.from_native(pl.Series("edge", edge_ints, dtype=pl.Int64), series_only=True)
-            .cast(dtype)
-            .to_list()
-        )
-        labels = [self._jsonify_scalar(value) for value in as_temporal]
+        max_offset = float(edges[-1]) if _is_number(edges[-1]) else 0.0
+        span = high_native - low_native  # a timedelta
+
+        def label_for(offset: Any) -> Any:
+            if not _is_number(offset) or max_offset <= 0:
+                return self._jsonify_scalar(low_native)
+            fraction = float(offset) / max_offset
+            value = low_native + span * fraction
+            return self._jsonify_scalar(value)
+
+        labels = [label_for(edge) for edge in edges]
         for index, spec in enumerate(bin_specs):
             spec["left_label"] = labels[index]
             spec["right_label"] = labels[index + 1]
@@ -725,12 +846,30 @@ class TableEngine:
             return frame
         return frame.collect()
 
-    def _rows_from_frame(self, frame: nw.DataFrame[Any]) -> list[dict[str, Any]]:
+    def _rows_from_frame(
+        self, frame: nw.DataFrame[Any], *, truncate: bool = False
+    ) -> list[dict[str, Any]]:
         rows = frame.rows(named=True)
-        return [self._jsonify_mapping(row) for row in rows]
+        return [self._jsonify_mapping(row, truncate=truncate) for row in rows]
 
-    def _jsonify_mapping(self, value: dict[str, Any]) -> dict[str, Any]:
-        return {key: self._jsonify_scalar(item) for key, item in value.items()}
+    def _jsonify_mapping(
+        self, value: dict[str, Any], *, truncate: bool = False
+    ) -> dict[str, Any]:
+        return {
+            key: self._jsonify_cell(item, truncate=truncate)
+            for key, item in value.items()
+        }
+
+    def _jsonify_cell(self, value: Any, *, truncate: bool) -> Any:
+        # A cell's converted value is what actually ships to the browser; cap
+        # it here, after conversion, so the budget reflects the on-the-wire
+        # size (bytes become hex, so a blob doubles before this check).
+        jsonified = self._jsonify_scalar(value)
+        if not truncate or self._max_cell_bytes is None:
+            return jsonified
+        if self._cell_size(jsonified) <= self._max_cell_bytes:
+            return jsonified
+        return self._truncation_marker(value, jsonified)
 
     def _jsonify_scalar(self, value: Any) -> Any:
         # Non-finite floats serialize to the literals NaN/Infinity, which are
@@ -750,3 +889,49 @@ class TableEngine:
         if isinstance(value, list):
             return [self._jsonify_scalar(item) for item in value]
         return value
+
+    def _cell_size(self, jsonified: Any) -> int:
+        # Strings dominate the large-cell cases (hex blobs, long text), so size
+        # them directly and skip the json.dumps cost. Collections need their
+        # full serialized footprint, including nesting, to be judged fairly.
+        if isinstance(jsonified, str):
+            return len(jsonified)
+        if isinstance(jsonified, (dict, list)):
+            return len(json.dumps(jsonified, default=str))
+        return 0
+
+    def _truncation_marker(self, original: Any, jsonified: Any) -> dict[str, Any]:
+        """Compact stand-in for an oversized cell value.
+
+        Carries enough to render a useful placeholder (a short preview and the
+        original magnitude) without shipping the whole payload. The full value
+        is fetched on demand via fetch_cell.
+        """
+        budget = self._max_cell_bytes or 0
+        preview_chars = min(256, budget)
+        if isinstance(original, bytes):
+            kind = "bytes"
+            size = len(original)
+            preview = original[: preview_chars // 2].hex()
+        elif isinstance(jsonified, str):
+            kind = "str"
+            size = len(jsonified)
+            preview = jsonified[:preview_chars]
+        elif isinstance(jsonified, list):
+            kind = "list"
+            size = len(jsonified)
+            preview = None
+        elif isinstance(jsonified, dict):
+            kind = "dict"
+            size = len(jsonified)
+            preview = None
+        else:
+            kind = "value"
+            size = self._cell_size(jsonified)
+            preview = str(jsonified)[:preview_chars]
+        return {
+            TRUNCATED_KEY: True,
+            "kind": kind,
+            "size": size,
+            "preview": preview,
+        }

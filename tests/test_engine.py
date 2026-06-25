@@ -549,3 +549,82 @@ def test_fetch_rows_applies_boolean_filters() -> None:
             limit=10,
             filters=[FilterSpec(column="flag", operator="eq", value="maybe")],
         )
+
+
+def test_fetch_rows_truncates_oversized_string_cells() -> None:
+    big = "x" * 5000
+    frame = pl.DataFrame({"id": [0, 1], "blob": [big, "small"]}).lazy()
+    engine = TableEngine(frame, max_cell_bytes=1024)
+
+    rows = engine.fetch_rows(offset=0, limit=10)["rows"]
+
+    marker = rows[0]["blob"]
+    assert marker["__tablescope_truncated__"] is True
+    assert marker["kind"] == "str"
+    assert marker["size"] == 5000
+    assert marker["preview"] == "x" * 256
+    # A small value in the same column is untouched.
+    assert rows[1]["blob"] == "small"
+
+
+def test_fetch_rows_truncates_oversized_bytes_cells() -> None:
+    big = b"\x00" * 5000
+    frame = pl.DataFrame({"id": [0], "blob": [big]}).lazy()
+    engine = TableEngine(frame, max_cell_bytes=1024)
+
+    marker = engine.fetch_rows(offset=0, limit=10)["rows"][0]["blob"]
+
+    assert marker["__tablescope_truncated__"] is True
+    assert marker["kind"] == "bytes"
+    # size is the original byte count, not the doubled hex length.
+    assert marker["size"] == 5000
+
+
+def test_fetch_rows_truncates_oversized_list_cells() -> None:
+    frame = pl.DataFrame({"id": [0], "vec": [list(range(5000))]}).lazy()
+    engine = TableEngine(frame, max_cell_bytes=1024)
+
+    marker = engine.fetch_rows(offset=0, limit=10)["rows"][0]["vec"]
+
+    assert marker["__tablescope_truncated__"] is True
+    assert marker["kind"] == "list"
+    assert marker["size"] == 5000
+
+
+def test_truncation_disabled_when_max_cell_bytes_zero() -> None:
+    big = "x" * 5000
+    frame = pl.DataFrame({"id": [0], "blob": [big]}).lazy()
+    engine = TableEngine(frame, max_cell_bytes=0)
+
+    assert engine.fetch_rows(offset=0, limit=10)["rows"][0]["blob"] == big
+
+
+def test_fetch_cell_returns_full_untruncated_value() -> None:
+    big = "x" * 5000
+    frame = pl.DataFrame({"id": [0, 1], "blob": [big, "small"]}).lazy()
+    engine = TableEngine(frame, max_cell_bytes=1024)
+
+    result = engine.fetch_cell(offset=0, column="blob")
+
+    assert result["column"] == "blob"
+    assert result["offset"] == 0
+    assert result["value"] == big
+
+
+def test_fetch_cell_honors_sort_context() -> None:
+    frame = pl.DataFrame({"id": [2, 0, 1], "label": ["c", "a", "b"]}).lazy()
+    engine = TableEngine(frame)
+
+    # Sorted by id ascending, row at offset 0 is id=0 / label "a".
+    result = engine.fetch_cell(
+        offset=0, column="label", sort=[SortSpec(column="id", direction="asc")]
+    )
+    assert result["value"] == "a"
+
+
+def test_fetch_cell_rejects_unknown_column() -> None:
+    import pytest
+
+    engine = make_engine()
+    with pytest.raises(KeyError):
+        engine.fetch_cell(offset=0, column="nonexistent")
