@@ -50,6 +50,21 @@ file types: `.parquet`, `.csv`, `.tsv`, `.arrow`/`.feather`/`.ipc`, and
 `.json`/`.ndjson`/`.jsonl`. Files are read with polars, using lazy pushdown
 where the format allows it.
 
+SQLite (`.sqlite`, `.sqlite3`, `.db`) and DuckDB (`.duckdb`, `.ddb`, `.db`)
+database files are also supported:
+
+```bash
+tablescope data.sqlite
+tablescope analytics.duckdb
+```
+
+A **Table** dropdown above the viewer lists the database's tables and views.
+The first entry is selected initially. Choosing another entry resets the viewer,
+including filters, sorting, and derived columns. DuckDB entries include their
+catalog and schema, so identically named tables remain distinct. Both engines
+open files read-only. DuckDB queries stay lazy; SQLite loads the selected table
+into memory. `.db` files are identified by their contents.
+
 Over SSH, pass `--no-open` and use the printed URL (forward the port, e.g.
 `ssh -L 6767:localhost:6767 host`):
 

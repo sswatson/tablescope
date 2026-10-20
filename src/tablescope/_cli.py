@@ -51,13 +51,33 @@ app = marimo.App(width="full")
 def _():
     import os
 
+    import marimo as mo
     import tablescope
     from tablescope._cli import resolve_source
+    from tablescope._database import DatabaseSource
 
     source = resolve_source(os.environ)
+    return DatabaseSource, mo, os, source, tablescope
+
+
+@app.cell
+def _(DatabaseSource, mo, source):
+    table_selector = (
+        mo.ui.dropdown(source.tables, value=source.tables[0], label="Table")
+        if isinstance(source, DatabaseSource) else None
+    )
+    table_selector
+    return (table_selector,)
+
+
+@app.cell
+def _(os, source, table_selector, tablescope):
+    selected_source = (
+        source.open_table(table_selector.value) if table_selector is not None else source
+    )
     page_size = int(os.environ.get("{page_size_env}", "100"))
     max_cell_bytes = int(os.environ.get("{max_cell_bytes_env}", "8192"))
-    tablescope.view(source, page_size=page_size, max_cell_bytes=max_cell_bytes)
+    tablescope.view(selected_source, page_size=page_size, max_cell_bytes=max_cell_bytes)
     return
 
 
@@ -67,7 +87,7 @@ if __name__ == "__main__":
 
 
 def load_source(path_str: str):
-    """Load a file into a polars frame that narwhals can normalize.
+    """Load a file into a frame, or a database catalog for table selection.
 
     Uses polars `scan_*` for lazy pushdown where the format supports it. The
     reader is chosen by the file extension.
@@ -76,7 +96,12 @@ def load_source(path_str: str):
     if not path.exists():
         raise FileNotFoundError(f"No such file: {path}")
 
+    from tablescope._database import DATABASE_SUFFIXES, DatabaseSource
+
     suffix = path.suffix.lower()
+    if suffix in DATABASE_SUFFIXES:
+        return DatabaseSource(path)
+
     import polars as pl
 
     if suffix == ".parquet":
@@ -96,7 +121,7 @@ def load_source(path_str: str):
 
     raise ValueError(
         f"Unsupported file type {suffix!r}. Supported: .parquet, .csv, .tsv, "
-        ".arrow/.feather/.ipc, .json/.ndjson/.jsonl."
+        ".arrow/.feather/.ipc, .json/.ndjson/.jsonl, .sqlite/.sqlite3/.db, .duckdb/.ddb."
     )
 
 
@@ -258,7 +283,7 @@ def main() -> None:
         "file",
         nargs="?",
         help=(
-            "Path to a data file (.parquet, .csv, .tsv, .arrow, .json, ...), "
+            "Path to a data file or SQLite/DuckDB database (.sqlite, .db, .duckdb, ...), "
             "or '-' to read piped data from stdin (see --format). Omit when "
             "using --table/--query to read from Databricks."
         ),
@@ -391,7 +416,11 @@ def main() -> None:
 
         # Fail fast on unreadable files / unsupported types before serving.
         try:
-            load_source(str(source_path))
+            validated_source = load_source(str(source_path))
+            from tablescope._database import DatabaseSource
+
+            if isinstance(validated_source, DatabaseSource):
+                validated_source.close()
         except Exception as exc:  # noqa: BLE001 - surface any reader error cleanly
             parser.error(str(exc))
 
